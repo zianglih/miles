@@ -1,7 +1,7 @@
 """Native host-arena and complete receiver checks.
 
 Manual-only: Linux, CUDA, nvCOMP 6, Torch, Snappy, LZ4 and Zstandard are required.
-Bitcomp uses one GPU and the Miles producer, without requiring DE. The two-engine
+Bitcomp and gap use one GPU and the Miles producer, without requiring DE. The two-engine
 DE test requires two SM100/SM103 GPUs; its barriers coordinate the oracle, not
 production preparation.
 """
@@ -122,9 +122,9 @@ def publish(
         writer.close()
 
 
-@pytest.mark.parametrize("codec", ["bitcomp", "bitcomp-zstd"])
+@pytest.mark.parametrize("codec", ["bitcomp", "bitcomp-zstd", "gap-zstd"])
 @pytest.mark.parametrize("residency", ["cuda", "mixed"])
-def test_bitcomp_receiver_double_buffer_exact_updates_and_stale_target(codec, residency, monkeypatch):
+def test_cuda_decoder_receiver_double_buffer_exact_updates_and_stale_target(codec, residency, monkeypatch):
     """Real producer/receiver, five batches, omitted frames and small XOR masks."""
     import torch
 
@@ -198,7 +198,10 @@ def test_bitcomp_receiver_double_buffer_exact_updates_and_stale_target(codec, re
                 assert not prepared.decode_plan.decoded_slots and not prepared.decode_plan.input_slots
                 assert backend.host_arena.tensor.is_pinned()
                 assert prepared.timings["compressed_batches"] == 5
-                assert prepared.timings["decoded_zero_bytes"] == 5 * frame_bytes
+                expected_zero_bytes = (
+                    (0 if residency == "cuda" else frame_bytes) if codec == "gap-zstd" else 5 * frame_bytes
+                )
+                assert prepared.timings["decoded_zero_bytes"] == expected_zero_bytes
                 assert prepared.timings["host_batch_plan_reused"] == int(version > 1)
                 for name, value in model.named_parameters():
                     assert torch.equal(value.cpu().flatten(), before[name])
@@ -220,7 +223,12 @@ def test_bitcomp_receiver_double_buffer_exact_updates_and_stale_target(codec, re
                     result = prepared.apply()
                     assert result["applied"] and result["target_version"] == version
                     assert result["timings"]["compressed_input_buffers"] == 2
-                    assert result["timings"]["decoded_buffers"] == 1
+                    if codec == "gap-zstd" and residency == "cuda":
+                        assert result["timings"]["decoded_buffers"] == 0
+                        assert result["timings"]["decoded_scratch_bytes"] == 0
+                    else:
+                        assert result["timings"]["decoded_buffers"] == 1
+                        assert result["timings"]["decoded_scratch_bytes"] > 0
                     assert result["timings"]["compressed_input_h2d_bytes"] > 0
                     assert result["timings"]["de_host_input_bytes"] == 0
                     for name, value in model.named_parameters():

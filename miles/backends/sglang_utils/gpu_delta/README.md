@@ -291,7 +291,16 @@ The receiver takes the codec and frame size (a positive integer of at most 4 MiB
 environment variable or default (the user guide lists the codecs). Frames for the
 decompression engine (DE) must fit the device's compressed and decoded limits, and all
 paths validate geometry, alignment and capacity. Streams can change codec
-without changing their canonical plan; native decoders are cached by inner codec.
+without changing their canonical plan; decoders are cached by inner codec.
+
+Gap frames run on CUDA SMs through Triton kernels in `codec.GapDecoder`, never on DE. Preparation
+refuses a gap frame that is not whole four-byte changes, holds more changes than decoded bytes, or
+(for dense fallback) decodes to an output that is not 16-byte aligned. Contiguous CUDA targets
+validate their overlapping gap frames in place during the decode step, check the batch status
+kernel, and scatter-XOR changes directly into live weights behind the sticky error gate without
+allocating a dense decoded mask; non-contiguous, multi-destination or CPU targets fall back to dense
+decoding into the decoded slot. A change past the frame, a repeated position or a zero value sets
+that frame's status before any weight in the batch is modified.
 
 Wrapped matrix frames use independent GPU-compressed outer Zstd chunks with at
 most 1 MiB output. CPU workers unwrap them into shared host storage. Plain
@@ -395,7 +404,7 @@ CUDA, one compute stream decodes and applies while a copy stream prefetches the 
 batch's compressed input into one of two slots. `receiver.py` documents the ordering.
 
 Only omitted frame gaps/tails are zeroed. A fully covered batch skips zeroing; one
-status kernel checks native sizes/statuses before each grouped XOR. Source binding
+status kernel checks decoder sizes/statuses before each grouped XOR. Source binding
 requires 16-byte aligned decoded slots, patches the prepared pointer slab and uploads
 it once; a misaligned slot is rejected because there is no fallback descriptor path.
 Derived consumer copies are gated by the sticky error. Computed images run in the

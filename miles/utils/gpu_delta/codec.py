@@ -8,6 +8,7 @@ The nvCOMP DE backend and Bitcomp batched decoder may wait for earlier work on
 the calling stream before submitting decompression, despite the Async API name.
 CUDA decoding uses two compressed device slots so H2D can overlap decode/apply,
 and one decoded output slot since decode and apply share the compute stream.
+Gap frames take the same plan through ``GapDecoder``, whose decode call is a Triton kernel.
 """
 
 from __future__ import annotations
@@ -21,8 +22,8 @@ from functools import cache
 import numpy as np
 import torch
 
-from miles.utils.gpu_delta import profiling
-from miles.utils.gpu_delta.nvcomp import _load_library, _NvcompApi
+from miles.utils.gpu_delta import gap, profiling
+from miles.utils.gpu_delta.nvcomp import _Alignments, _load_library, _NvcompApi
 from miles.utils.gpu_delta.publication import MAX_FRAME_BYTES
 
 
@@ -76,10 +77,10 @@ class DecodeWorkspace:
 
 @cache
 def decoder_backend(device, inner_codec):
-    """Hardware DE for Snappy/LZ4 on SM100/SM103; CUDA decoding for Bitcomp and on other devices."""
+    """Hardware DE for Snappy/LZ4 on SM100/SM103; CUDA decoding for Bitcomp, gap and on other devices."""
     if inner_codec in {"snappy", "lz4"}:
         return "hardware" if torch.cuda.get_device_capability(device) in {(10, 0), (10, 3)} else "cuda"
-    elif inner_codec == "bitcomp":
+    elif inner_codec in {"bitcomp", "gap"}:
         return "cuda"
     else:
         raise ValueError(f"unsupported GPU delta inner codec: {inner_codec}")
@@ -153,12 +154,19 @@ class NvcompDecoder(_NvcompApi):
             raise ValueError("Misaligned decoder workspace")
         return workspace
 
-    def _frame_geometry(self, table, counts, input_base, input_bytes):
+    def _frame_geometry(self, table, counts, input_base, input_bytes, direct_counts=None):
         """Validate numeric rows and derive workspace/output bounds in one pass."""
         if table.dtype != np.int64 or table.shape != (4, sum(counts)) or not table.flags.c_contiguous:
             raise ValueError("Expected contiguous int64(4,N) frame metadata")
         if not 0 <= input_base <= _INT64_MAX - input_bytes:
             raise ValueError("Input pointer arithmetic exceeds signed metadata")
+        if direct_counts is not None:
+            if len(direct_counts) != len(counts) or any(
+                not 0 <= direct <= count for direct, count in zip(direct_counts, counts, strict=True)
+            ):
+                raise ValueError("Direct frame counts must match batch counts")
+            if not isinstance(self, GapDecoder) and any(direct_counts):
+                raise ValueError("Direct frame apply is only supported by GapDecoder")
         slots = self.decoded_slot_count
         bounds, remainders, geometry = [0] * slots, [None] * slots, []
         maximum = self.maximum_chunk_bytes
@@ -189,21 +197,24 @@ class NvcompDecoder(_NvcompApi):
                 )
             if int(inputs.min()) < 0 or np.any(inputs > input_bytes - encoded):
                 raise ValueError("Encoded frame outside input allocation")
-            if int(outputs.min()) < 0 or np.any(outputs > _INT64_MAX - decoded):
-                raise ValueError("Output arithmetic exceeds signed metadata")
-            if count > 1 and np.any(outputs[1:] < outputs[:-1] + decoded[:-1]):
-                raise ValueError("Overlapping or unordered decoded frames")
             if in_align > 1 and np.any((inputs + input_base) % in_align):
                 raise ValueError("Misaligned encoded frame")
-            if out_align > 1:
-                remainder = outputs % out_align
-                first = int(remainder[0])
-                if np.any(remainder != first) or remainders[slot] not in (None, first):
-                    raise ValueError("Misaligned decoded frame")
-            else:
-                first = 0
-            remainders[slot] = first
-            bounds[slot] = max(bounds[slot], int(outputs[-1] + decoded[-1]))
+            dense = count - (direct_counts[index] if direct_counts is not None else 0)
+            if dense:
+                dense_decoded, dense_outputs = decoded[:dense], outputs[:dense]
+                if int(dense_outputs.min()) < 0 or np.any(dense_outputs > _INT64_MAX - dense_decoded):
+                    raise ValueError("Output arithmetic exceeds signed metadata")
+                if dense > 1 and np.any(dense_outputs[1:] < dense_outputs[:-1] + dense_decoded[:-1]):
+                    raise ValueError("Overlapping or unordered decoded frames")
+                if out_align > 1:
+                    remainder = dense_outputs % out_align
+                    first = int(remainder[0])
+                    if np.any(remainder != first) or remainders[slot] not in (None, first):
+                        raise ValueError("Misaligned decoded frame")
+                else:
+                    first = 0
+                remainders[slot] = first
+                bounds[slot] = max(bounds[slot], int(dense_outputs[-1] + dense_decoded[-1]))
             if count > _INT64_MAX // decoded_max:
                 raise ValueError("Decoded geometry sum exceeds signed metadata")
             geometry.append((count, decoded_max, int(decoded.sum())))
@@ -216,6 +227,7 @@ class NvcompDecoder(_NvcompApi):
         counts: Sequence[int],
         host_input: torch.Tensor,
         stream: torch.cuda.Stream,
+        direct_counts: Sequence[int] | None = None,
     ) -> PreparedDecodePlan:
         """Prepare numeric metadata and small workspace without decoded output.
 
@@ -229,7 +241,9 @@ class NvcompDecoder(_NvcompApi):
         if stream.device != self.device:
             raise ValueError("Decoder stream/device mismatch")
         input_base = host_input.data_ptr()
-        geometry, bounds, remainders = self._frame_geometry(table, counts, input_base, host_input.numel())
+        geometry, bounds, remainders = self._frame_geometry(
+            table, counts, input_base, host_input.numel(), direct_counts=direct_counts
+        )
         with torch.cuda.device(self.device), torch.cuda.stream(stream):
             workspace = self._allocate_workspace(geometry, stream.cuda_stream)
             host = torch.empty(table.shape, dtype=torch.int64, device="cpu", pin_memory=True)
@@ -253,7 +267,69 @@ class NvcompDecoder(_NvcompApi):
             output_bounds=bounds,
             output_remainders=remainders,
             input_frames=table[:2],
+            direct_counts=direct_counts,
         )
+
+
+class GapDecoder(NvcompDecoder):
+    """Gap frames on CUDA SMs: direct validate+scatter-XOR or dense fallback decode."""
+
+    def __init__(self, device: torch.device):
+        self.device = torch.device(device)
+        if self.device.type != "cuda" or self.device.index is None:
+            raise ValueError("Delta decoder requires an explicit CUDA device")
+        self.inner_codec, self.backend, self.hardware = "gap", decoder_backend(self.device, "gap"), False
+        self._label, self._options = "gap/cuda", None
+        self.maximum_chunk_bytes = _INT64_MAX
+        self.alignments = _Alignments(input=1, output=gap.ALIGNMENT, temp=1)
+        self._decode_kernel = gap.compiled_decode(self.device.index)
+        self._validate_kernel = gap.compiled_validate(self.device.index)
+        self._scatter_kernel = gap.compiled_scatter(self.device.index)
+
+    def temporary_bytes(self, geometry, cuda_stream) -> int:
+        return 0
+
+    def _frame_geometry(self, table, counts, input_base, input_bytes, direct_counts=None):
+        geometry = super()._frame_geometry(table, counts, input_base, input_bytes, direct_counts=direct_counts)
+        encoded, decoded = table[1], table[2]
+        if np.any(encoded % gap.CHANGE_BYTES) or np.any(encoded > gap.CHANGE_BYTES * decoded):
+            raise ValueError("Gap frames hold four bytes per change and at most one change per decoded byte")
+        return geometry
+
+    def _decode(
+        self,
+        inputs,
+        encoded_sizes,
+        decoded_sizes,
+        actual_sizes,
+        count,
+        temporary,
+        temporary_bytes,
+        outputs,
+        options,
+        statuses,
+        stream,
+    ):
+        """Launch only, as nvCOMP: a corrupt frame reports a nonzero status."""
+        self._decode_kernel[(count, 1, 1)](
+            inputs, encoded_sizes, decoded_sizes, actual_sizes, outputs, statuses, stream=stream
+        )
+        return 0
+
+    def _validate(self, inputs, encoded_sizes, decoded_sizes, actual_sizes, count, statuses, stream):
+        self._validate_kernel[(count, 1, 1)](
+            inputs, encoded_sizes, decoded_sizes, actual_sizes, statuses, stream=stream
+        )
+
+    def _scatter(self, inputs, encoded_sizes, count, targets, starts, stops, error, stream):
+        self._scatter_kernel[(count, 1, 1)](
+            inputs, encoded_sizes, targets, starts, stops, error, stream=stream
+        )
+
+
+def create_decoder(device, inner_codec):
+    """The receiver's decoder of one inner codec."""
+    return GapDecoder(device) if inner_codec == "gap" else NvcompDecoder(device, inner_codec)
 
 
 def _pack_inputs(inputs, sizes, alignment):
@@ -308,6 +384,7 @@ class PreparedDecodePlan:
         output_bounds,
         output_remainders,
         input_frames=None,
+        direct_counts=None,
     ):
         self.decoder, self.stream = decoder, stream
         self.workspace = workspace
@@ -330,6 +407,8 @@ class PreparedDecodePlan:
             input_slot = index % 2
             decoded_slot = index % decoded_slot_count
             end = offset + count
+            direct = direct_counts[index] if direct_counts is not None else 0
+            fallback = count - direct
             if input_slot:
                 self._odd_frame_mask[offset:end] = True
             rows = metadata[:, offset:end]
@@ -342,7 +421,7 @@ class PreparedDecodePlan:
                 rows[1].data_ptr(),
                 expected_sizes.data_ptr(),
                 actual_sizes.data_ptr(),
-                count,
+                fallback,
                 temporary.data_ptr(),
                 temporary.numel(),
                 rows[3].data_ptr(),
@@ -350,6 +429,22 @@ class PreparedDecodePlan:
                 statuses.data_ptr(),
                 stream.cuda_stream,
             )
+            if direct:
+                validate_arguments = (
+                    rows[0, fallback:].data_ptr(),
+                    rows[1, fallback:].data_ptr(),
+                    expected_sizes[fallback:].data_ptr(),
+                    actual_sizes[fallback:].data_ptr(),
+                    direct,
+                    statuses[fallback:].data_ptr(),
+                    stream.cuda_stream,
+                )
+                direct_inputs = (
+                    rows[0, fallback:].data_ptr(),
+                    rows[1, fallback:].data_ptr(),
+                )
+            else:
+                validate_arguments = direct_inputs = None
             if not decoder.hardware:
                 inputs, sizes = input_frames[:, offset:end]
                 input_offsets, copy_ranges, capacity = _pack_inputs(inputs, sizes, decoder.alignments.input)
@@ -377,6 +472,10 @@ class PreparedDecodePlan:
                     input_offsets=input_offsets,
                     copy_ranges=copy_ranges,
                     input_copies=[],
+                    fallback_count=fallback,
+                    direct_count=direct,
+                    _validate_arguments=validate_arguments,
+                    _direct_inputs=direct_inputs,
                 )
             )
             offset = end
@@ -449,7 +548,7 @@ class PreparedDecodePlan:
                         )
                         for source, destination, length in batch.copy_ranges
                     ]
-            if has_frames:
+            if has_frames and any(self.output_bounds):
                 if expected_slots == 1:
                     np.add(self._all_output_offsets, bases[0], out=self.host_metadata[3].numpy())
                 else:
@@ -479,6 +578,10 @@ class PreparedDecode:
     input_offsets: np.ndarray | None
     copy_ranges: tuple
     input_copies: list
+    fallback_count: int = 0
+    direct_count: int = 0
+    _validate_arguments: tuple | None = None
+    _direct_inputs: tuple | None = None
 
     @profiling.annotate("gpu_delta.pause.h2d_input")
     def copy_input(self, stream) -> None:
@@ -499,6 +602,22 @@ class PreparedDecode:
         The session owns the final fence and calling-stream context. Foreign
         allocation finalizers also fence their recorded consumers before freeing.
         """
-        if not self.statuses.numel():
+        if self.fallback_count:
+            self.decoder._check(self.decoder._decode(*self._arguments))
+        if self.direct_count:
+            self.decoder._validate(*self._validate_arguments)
+
+    @profiling.annotate("gpu_delta.pause.direct_gap_apply")
+    def direct_apply(self, direct_meta: torch.Tensor, error: torch.Tensor) -> None:
+        """Scatter-XOR validated direct gap frames into live weights behind the error gate."""
+        if not self.direct_count:
             return
-        self.decoder._check(self.decoder._decode(*self._arguments))
+        self.decoder._scatter(
+            *self._direct_inputs,
+            self.direct_count,
+            direct_meta[0].data_ptr(),
+            direct_meta[1].data_ptr(),
+            direct_meta[2].data_ptr(),
+            error.data_ptr(),
+            self.stream.cuda_stream,
+        )

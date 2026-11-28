@@ -156,15 +156,15 @@ class TestCanonicalPlanCache(unittest.TestCase):
 
 class TestReceiverPreparation(unittest.TestCase):
     def test_matrix_pipelines_fence_each_slot_before_its_apply_and_reuse(self):
-        # Both branches of _apply_matrices, with recording streams.
-        for hardware in (False, True):
-            with self.subTest(hardware=hardware):
-                self._check_matrix_pipeline(hardware)
+        # All branches of _apply_matrices, with recording streams.
+        for hardware, direct in ((False, False), (False, True), (True, False)):
+            with self.subTest(hardware=hardware, direct=direct):
+                self._check_matrix_pipeline(hardware, direct)
 
-    def _check_matrix_pipeline(self, hardware):
+    def _check_matrix_pipeline(self, hardware, direct=False):
         # The io stream copies inputs for CUDA decode on the compute stream, or decodes on the DE engine itself.
         # It fills each slot; the compute stream waits for that before the batch's status gate, and a refill
-        # waits for the release two batches later.
+        # waits for the release two batches later. Direct gap keeps the input slot until direct_apply finishes.
         events = []
 
         class Stream:
@@ -199,19 +199,23 @@ class TestReceiverPreparation(unittest.TestCase):
                 zero_ranges=[],
                 check_status=lambda i=i: events.append(("status", i)),
                 apply=lambda i=i: events.append(("apply", i)),
+                direct_apply=(lambda i=i: events.append(("direct", i))) if direct else None,
             )
             for i in range(4)
         ]
         with patch.object(torch.cuda, "stream", return_value=nullcontext()):
             prepared._apply_matrices()
         self.assertEqual(events[0], ("io", "wait", "compute"))
-        filled, released = ("decode", "apply") if hardware else ("copy", "decode")
+        filled = "decode" if hardware else "copy"
+        released = "apply" if hardware else ("direct" if direct else "decode")
         for i in range(4):
             slot, fill = i % 2, events.index((filled, i))
             ready = events.index(("io", "record", f"ready{slot}"), fill)
             self.assertLess(events.index(("compute", "wait", f"ready{slot}"), ready), events.index(("status", i)))
             self.assertLess(events.index(("decode", i)), events.index(("status", i)))
             self.assertLess(events.index(("status", i)), events.index(("apply", i)))
+            if direct:
+                self.assertLess(events.index(("apply", i)), events.index(("direct", i)))
             if i < 3:  # The next copy is queued before this decode; the next DE decode after this apply.
                 first, then = (("apply", i), ("decode", i + 1)) if hardware else (("copy", i + 1), ("decode", i))
                 self.assertLess(events.index(first), events.index(then))
@@ -279,6 +283,95 @@ class TestReceiverPreparation(unittest.TestCase):
         empty, counts, gaps = receiver._plan_decode([], publication, offsets)
         self.assertEqual(empty.shape, (4, 0))
         self.assertEqual((counts, gaps), ([], []))
+
+    def test_direct_gap_planning_splits_targets_and_clips_row_slices(self):
+        # _direct_target accepts only a single contiguous CUDA piece.
+        self.assertEqual(receiver._direct_target((((16, (16,), (1,), (16,), (1,)), 8, 4096, None),)), (8, 16, 4096))
+        for ineligible in (
+            (),
+            (((16, (16,), (1,), (16,), (1,)), 0, 4096, ("cpu", 0, None)),),
+            (((16, (4, 4), (8, 1), (16,), (1,)), 0, 4096, None),),
+            (((16, (16,), (1,), (4, 4), (8, 1)), 0, 4096, None),),
+            (
+                ((8, (8,), (1,), (8,), (1,)), 0, 4096, None),
+                ((8, (8,), (1,), (8,), (1,)), 8, 8192, None),
+            ),
+        ):
+            self.assertIsNone(receiver._direct_target(ineligible))
+
+        # Batch 0 has 1 fallback tensor (ordinal 0) + 1 TP row-sharded direct tensor (ordinal 1, slice [24, 56));
+        # Batch 1 has 1 direct tensor (ordinal 2, slice [0, 16)) whose only frame lies outside the slice.
+        plans = [
+            (np.array([[0], [0]], dtype="<i8"), 32, None),
+            (np.empty((2, 0), dtype="<i8"), 0, None),
+        ]
+        direct_plans = [
+            (np.array([1], dtype="<i8"), np.array([24], dtype="<i8"), np.array([32], dtype="<i8"), np.array([4096], dtype="<i8")),
+            (np.array([2], dtype="<i8"), np.array([0], dtype="<i8"), np.array([16], dtype="<i8"), np.array([8192], dtype="<i8")),
+        ]
+        tensors = np.zeros(3, dtype=TENSOR_DTYPE)
+        tensors["frame_start"] = [0, 1, 5]
+        tensors["frame_count"] = [1, 4, 1]
+        tensors["gap_start"] = [0, 1, 1]
+        tensors["gap_count"] = [1, 0, 0]
+        # Ordinal 1 frames cover [0,16) (outside), [16,32) (straddles start), [32,48) (inside), [48,64) (straddles stop).
+        # Ordinal 2 frame covers [32,48) (outside [0,16)).
+        publication = SimpleNamespace(
+            tensors=tensors,
+            frames=np.array(
+                [
+                    [0, 0, 16, 32, 48, 0],
+                    [4, 4, 8, 4, 8, 4],
+                    [16, 16, 16, 16, 16, 16],
+                    [16, 0, 16, 32, 48, 32],
+                ],
+                dtype="<i8",
+            ),
+            gaps=np.array([[0, 16]], dtype="<i8"),
+        )
+        offsets = np.array([100, 200, 300], dtype="<i8")
+        table, counts, gaps, direct_counts, direct_meta = receiver._plan_direct_gap(
+            plans, direct_plans, publication, offsets
+        )
+        self.assertEqual(counts, [4, 0])
+        self.assertEqual(direct_counts, [3, 0])
+        np.testing.assert_array_equal(
+            table,
+            [
+                [100, 216, 232, 248],
+                [4, 8, 4, 8],
+                [16, 16, 16, 16],
+                [16, 0, 0, 0],
+            ],
+        )
+        np.testing.assert_array_equal(
+            direct_meta,
+            [
+                [4096, 4096 + 8, 4096 + 24],
+                [8, 0, 0],
+                [16, 16, 8],
+            ],
+        )
+        np.testing.assert_array_equal(gaps[0], [[0, 16]])
+        self.assertEqual(gaps[1].shape, (0, 2))
+        # All-keep multi-frame direct tensor with nonzero dec_off must keep frame-local [0, dec_bytes) bounds.
+        all_keep_plans = [(np.empty((2, 0), dtype="<i8"), 0, None)]
+        all_keep_direct = [
+            (np.array([0], dtype="<i8"), np.array([0], dtype="<i8"), np.array([64], dtype="<i8"), np.array([4096], dtype="<i8"))
+        ]
+        all_keep_tensors = np.zeros(1, dtype=TENSOR_DTYPE)
+        all_keep_tensors["frame_count"] = [2]
+        all_keep_pub = SimpleNamespace(
+            tensors=all_keep_tensors,
+            frames=np.array([[0, 16], [4, 8], [16, 12], [0, 32]], dtype="<i8"),
+            gaps=np.empty((0, 2), dtype="<i8"),
+        )
+        t2, c2, _, dc2, m2 = receiver._plan_direct_gap(
+            all_keep_plans, all_keep_direct, all_keep_pub, np.array([100], dtype="<i8")
+        )
+        self.assertEqual((c2, dc2), ([2], [2]))
+        np.testing.assert_array_equal(t2[3], [0, 0])
+        np.testing.assert_array_equal(m2, [[4096, 4096 + 32], [0, 0], [16, 12]])
 
     def test_prepare_uses_shared_publication_and_only_local_ordinals(self):
         backend, catalog = TestCanonicalPlanCache().publication()
