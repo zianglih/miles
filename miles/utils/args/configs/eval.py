@@ -44,11 +44,10 @@ class EvalConfig(BaseConfig):
         str | None,
         Arg(
             help=(
-                "Staging directory for per-eval immutable snapshots (written to "
-                "`{eval_hf_dir}/step_{rollout_id}`). Point at tmpfs (e.g. /dev/shm/...) to "
-                "avoid disk. Dedicated GPU-delta eval writes base-relative publications; "
-                "other eval backends write HF checkpoints. When unset and --save-hf is set, eval reuses the --save-hf "
-                "checkpoints instead of exporting its own snapshots."
+                "Stage eval snapshots in `{eval_hf_dir}/step_{rollout_id}`. Dedicated GPU-delta eval "
+                "stages only a descriptor here and keeps the payload under --update-weight-disk-dir. "
+                "Use a path visible to both trainer and eval controller. Other modes stage HF checkpoints. "
+                "When unset, eval can use the --save-hf export directory."
             )
         ),
     ] = None

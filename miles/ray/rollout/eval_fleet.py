@@ -142,35 +142,25 @@ class InferenceControllerEvalFleet:
     async def _pin_fleet(self, checkpoint_dir: str, weight_version: str, *, retries: int = 2) -> bool:
         """Load the snapshot into every fleet engine and confirm all report
         ``weight_version`` — the router load-balances across engines, so a single
-        stale engine would mix versions. HF loads may retry; uncertain GPU-delta
-        applications never replay XOR. ``False`` lets the caller skip the point."""
-        if self._gpu_delta is not None:
-            retries = 1
+        stale engine would mix versions. Only HF loads can safely retry after
+        a lost reply. Return ``False`` to skip a point that failed to pin."""
+        attempts = 1 if self._gpu_delta is not None else retries
         versions: list = []
-        for attempt in range(retries):
+        for attempt in range(attempts):
             try:
+                clients = await self._fleet_api_clients()
                 if self._gpu_delta is not None:
-                    await self._gpu_delta.pin(
-                        await self._fleet_api_clients(),
-                        checkpoint_dir,
-                        weight_version,
-                        EVAL_WEIGHT_LOAD_TIMEOUT_SECS,
-                    )
+                    await self._gpu_delta.pin(clients, checkpoint_dir, weight_version, EVAL_WEIGHT_LOAD_TIMEOUT_SECS)
                 else:
-                    await asyncio.wait_for(
-                        asyncio.gather(
-                            *[
-                                client.update_weights_from_disk(
-                                    model_path=checkpoint_dir, weight_version=weight_version
-                                )
-                                for client in await self._fleet_api_clients()
-                            ]
-                        ),
-                        timeout=EVAL_WEIGHT_LOAD_TIMEOUT_SECS,
+                    loads = (
+                        client.update_weights_from_disk(model_path=checkpoint_dir, weight_version=weight_version)
+                        for client in clients
                     )
+                    await asyncio.wait_for(asyncio.gather(*loads), timeout=EVAL_WEIGHT_LOAD_TIMEOUT_SECS)
+                # Verify the current membership in case a cell joined during the load.
                 versions = await self._weight_versions()
             except Exception as e:
-                logger.warning(f"Weight pin to {checkpoint_dir} failed (attempt {attempt + 1}/{retries}): {e}")
+                logger.warning(f"Weight pin to {checkpoint_dir} failed (attempt {attempt + 1}/{attempts}): {e}")
                 continue
             if versions and all(str(v) == weight_version for v in versions):
                 return True

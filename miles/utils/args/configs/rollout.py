@@ -284,8 +284,8 @@ class RolloutRelatedConfig(BaseConfig):
                 "'http-lora' is LoRA-only: rank 0 hands the adapter to each engine's LoRA load route over "
                 "HTTP (see --http-lora-ship), so the trainer and the engines need not share a vendor, an "
                 "interconnect, or a host. "
-                "'gpu-delta' publishes canonical GPU-encoded frames using the publication-selected codec "
-                "for streaming SGLang GPU apply."
+                "'gpu-delta' publishes XOR masks relative to the HF base or the previous rollout "
+                "version. SGLang streams the encoded matrix frames onto the GPU for application."
             ),
         ),
     ] = "broadcast"
@@ -311,10 +311,10 @@ class RolloutRelatedConfig(BaseConfig):
         str | None,
         Arg(
             help=(
-                "Filesystem directory disk-delta weight sync publishes to: one delta directory "
-                "(changed tensors only) per sync, written by the trainer and read by every "
-                "rollout host. Also stores immutable framed publications for gpu-delta and serves as "
-                "the adapter staging directory of --http-lora-ship path. Required for disk-delta and gpu-delta."
+                "Shared directory required by disk-delta and gpu-delta, written by the trainer "
+                "and read by the engines. Disk-delta publishes changed tensors per sync. GPU-delta "
+                "also keeps immutable eval payloads here so engines can undo a prior snapshot. "
+                "With --http-lora-ship path, this is the adapter staging directory."
             )
         ),
     ] = None
@@ -347,12 +347,9 @@ class RolloutRelatedConfig(BaseConfig):
             type_parser=None,
             choices=["xor", "overwrite"],
             help=(
-                "Delta encoding: gpu-delta supports only xor; disk-delta supports xor and overwrite. "
-                "'xor' (default): new ^ old — "
-                "smallest wire and fastest, but an involution that must be applied exactly once "
-                "against the correct base (applying it twice reverts). 'overwrite': changed positions "
-                "+ new absolute values — larger, but idempotent. Both are byte-level and dtype-blind; "
-                "the engine reads the choice from each version's index metadata."
+                "Both gpu-delta and disk-delta support 'xor' (default). Apply new ^ old once "
+                "against the correct base. Applying it twice restores the base. Only disk-delta "
+                "supports 'overwrite', which writes absolute values at changed positions and is idempotent."
             ),
         ),
     ] = "xor"
