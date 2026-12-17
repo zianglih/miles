@@ -9,10 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from miles_gpu_delta.trainer.eval import (
-    EvalSnapshotUpdater,
-    record_eval_stream,
-)
+from miles_gpu_delta.trainer.eval import EvalSnapshotUpdater, record_eval_stream
 
 from miles.ray.rollout.eval_fleet import EVAL_WEIGHT_LOAD_TIMEOUT_SECS, InferenceControllerEvalFleet
 from miles.utils.args.custom_function import CustomFunctionConfig

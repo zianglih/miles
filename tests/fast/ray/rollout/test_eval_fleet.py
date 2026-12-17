@@ -344,15 +344,11 @@ class TestProtocolEvalSnapshotPinner:
         pin_calls: list[tuple[int, str, str, float]] = []
 
         class _Pinner(EvalSnapshotPinner):
-            pass
+            async def pin(self, clients, checkpoint_dir, weight_version, timeout):
+                pin_calls.append((len(clients), checkpoint_dir, weight_version, timeout))
+                raise TimeoutError("lost reply")
 
         _Pinner.retryable = retryable
-
-        async def _pin(self, clients, checkpoint_dir, weight_version, timeout):
-            pin_calls.append((len(clients), checkpoint_dir, weight_version, timeout))
-            raise TimeoutError("lost reply")
-
-        _Pinner.pin = _pin
 
         class _Protocol(WeightTransferProtocol):
             @classmethod
