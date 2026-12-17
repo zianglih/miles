@@ -19,6 +19,7 @@ from tqdm import tqdm
 
 from miles.backends.sglang_utils.arguments import sglang_attention_dp_enabled
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
+from miles.backends.training_utils.checkpoint.io import write_checkpoint_dir
 from miles.backends.training_utils.parallel import ParallelState
 from miles.backends.training_utils.weight_update.conn_status import ConnStatusManager
 from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol
@@ -45,6 +46,7 @@ from miles.backends.training_utils.weight_update.weights_export import (
 )
 from miles.utils import async_utils
 from miles.utils.distributed_utils import get_gloo_group
+from miles.utils.hf_utils.config import HF_EXPORT_COMPLETE_MARKER
 from miles.utils.lora.utils import LORA_ADAPTER_NAME
 from miles.utils.timer import timer
 
@@ -201,6 +203,30 @@ class WeightUpdater:
         if writer is not None:
             writer.close()
         return True
+
+    @torch.no_grad()
+    def export_eval_snapshot(self, path: str, weight_version: int, *, in_hf_export: bool = False) -> None:
+        """Export a protocol-native eval snapshot to ``path`` (collective).
+
+        Standalone exports (``in_hf_export=False``) replace ``path`` and stamp ``HF_EXPORT_COMPLETE_MARKER``
+        after every rank succeeds. Companion exports inside ``--save-hf`` reuse the already-written directory.
+        """
+        placement = self._hf_weight_iterator.placement
+
+        def write(directory: Path | str) -> None:
+            self.protocol.export_eval_snapshot(
+                str(directory),
+                weight_version,
+                self._iter_base_buckets,
+                parallel_state=self.parallel_state,
+                placement=placement,
+                in_hf_export=in_hf_export,
+            )
+
+        if in_hf_export:
+            write(path)
+        else:
+            write_checkpoint_dir(path, write, completion_marker=HF_EXPORT_COMPLETE_MARKER)
 
     def finalize_weights_export(self, export_dir: str, *, wait: bool) -> WeightsExport | None:
         """This rank's share of the export into ``export_dir``; None when it did not run here."""
