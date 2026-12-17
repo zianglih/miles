@@ -9,11 +9,7 @@ from pathlib import Path
 
 import orjson
 from miles_gpu_delta.trainer.client import get_gpu_delta_info
-from miles_gpu_delta.trainer.session import (
-    activate_engine,
-    committed_endpoint,
-    engine_identities,
-)
+from miles_gpu_delta.trainer.session import activate_engine, committed_endpoint, engine_identities
 
 from miles.backends.training_utils.weight_update.protocol import EvalSnapshotPinner
 
