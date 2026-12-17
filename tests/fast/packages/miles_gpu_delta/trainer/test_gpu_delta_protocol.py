@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import shutil
 import threading
 import time
 from argparse import Namespace
@@ -19,6 +20,8 @@ import torch
 from miles_gpu_delta.trainer import protocol as gpu_delta
 from miles_gpu_delta.utils import encoder as gpu_delta_encoder
 from miles_gpu_delta.utils import publication as gpu_delta_publication
+
+from miles.utils.hf_utils.config import HF_EXPORT_COMPLETE_MARKER
 
 _PARALLEL_STATE = SimpleNamespace(is_metrics_rank=True)
 
@@ -829,6 +832,219 @@ def test_engine_weights_export_publishes_committed_weights_against_the_anchor(tm
     failed = protocol.engine_weights_writer(tmp_path / "weights" / "step_3", "gpu-delta")
     failed.close(failed=RuntimeError("update stopped"))
     assert failed.poll(wait=True).state == "failed" and not (tmp_path / "weights" / "step_3").exists()
+
+
+def test_eval_snapshot_after_commit_reuses_committed_snapshot_and_cached_recovery_payload(
+    tmp_path, single_rank, monkeypatch
+):
+    protocol = _ready_protocol(tmp_path, monkeypatch)
+
+    async def activate(clients, cohort, publication, weight_version=None, **options):
+        return _activation_result(cohort)
+
+    monkeypatch.setattr(gpu_delta.gpu_delta_session, "activate_publication", activate)
+    assert protocol.begin_sync(5, _buckets)
+    protocol.send_bucket([("w", torch.tensor([9, 10, 11, 12], dtype=torch.uint8))])
+    protocol.after_base_weights()
+    protocol.finalize(5)
+
+    writer = protocol.engine_weights_writer(tmp_path / "weights" / "step_5", "gpu-delta")
+    writer.close()
+    assert writer.poll(wait=True).state == "saved"
+    cached = protocol._recovery_payload
+
+    unexpected_export = Mock(side_effect=AssertionError("Committed step must not re-export from Megatron"))
+    descriptor = protocol.export_eval_snapshot(
+        str(tmp_path / "eval-step-5"),
+        5,
+        unexpected_export,
+        parallel_state=_PARALLEL_STATE,
+        placement=gpu_delta.UpdateWeightFromGpuDelta.required_placement,
+    )
+    unexpected_export.assert_not_called()
+    assert protocol._recovery_payload is cached
+    assert (descriptor["base_version"], descriptor["target_version"]) == (0, 1)
+    assert (tmp_path / "eval-step-5/gpu_delta/READY.json").is_file()
+
+
+def test_eval_snapshot_needs_no_receivers_and_reuses_recovery_payload(tmp_path, single_rank, monkeypatch):
+    protocol = _ready_protocol(tmp_path, monkeypatch, connect=False)
+    protocol.is_sender = None
+    describe = Mock(side_effect=AssertionError("Snapshot export must not contact receivers"))
+    monkeypatch.setattr(protocol, "_describe", describe)
+    published = []
+    protocol._post_write_hook = lambda args, directory, readers: published.append(
+        (Path(directory).resolve(), readers, (Path(directory) / "READY.json").exists())
+    )
+    monkeypatch.setattr(gpu_delta, "compute_custom_function_config", lambda args, path: args)
+    exports = []
+
+    def export(materialize):
+        exports.append(True)
+        yield from _buckets(materialize)
+
+    placement = gpu_delta.UpdateWeightFromGpuDelta.required_placement
+    assert not protocol._baseline_captured
+    build_catalog = Mock(wraps=gpu_delta_publication.build_cached_catalog)
+    monkeypatch.setattr(gpu_delta_publication, "build_cached_catalog", build_catalog)
+    first = protocol.export_eval_snapshot(
+        str(tmp_path / "eval-first"), 1, export, parallel_state=_PARALLEL_STATE, placement=placement
+    )
+    assert exports == [True, True]  # Once for HF ownership, once for current weights.
+    cached = protocol._recovery_payload
+    assert cached.raw["w"] == bytes([4, 4, 4, 12])
+    assert (tmp_path / "eval-first/gpu_delta/READY.json").is_file()
+    assert not (tmp_path / "eval-first/.complete").exists()  # The updater owns snapshot completion.
+    again = protocol.export_eval_snapshot(
+        str(tmp_path / "eval-again"), 1, export, parallel_state=_PARALLEL_STATE, placement=placement
+    )
+    # Retiring the eval queue's staging directory must not remove the XOR
+    # publication needed to cancel a previously applied snapshot.
+    first_manifest = Path(first["manifest_path"])
+    assert first_manifest.parent.parent == protocol._stream_dir
+    shutil.rmtree(tmp_path / "eval-first")
+    assert first_manifest.is_file()
+    assert (first_manifest.parent / "owner-00000.bin").read_bytes() == cached.raw["w"]
+    build_catalog.assert_called_once()
+    catalog = (first_manifest.parent / "catalog.json").read_bytes()
+    assert (Path(again["manifest_path"]).parent / "catalog.json").read_bytes() == catalog
+    assert first["publication_id"] != again["publication_id"]
+    assert first["stream_id"] == again["stream_id"] == protocol._stream_id
+    assert first["base_version"] == again["base_version"] == 0
+    assert first["target_version"] == again["target_version"] == 1
+    assert exports == [True, True] and protocol._recovery_payload is cached
+    assert protocol._gpu_encoders[protocol._initial_sync_codec].finish_device.call_count == 1
+    assert protocol._publication_version == 0 and protocol._snapshot is protocol._hf_snapshot
+    assert protocol._target_step == 1 and not protocol._committed_incarnations
+    assert [engine.version for engine in protocol.rollout_engines] == ["default", "default"]
+    describe.assert_not_called()
+    assert published == [
+        (Path(first["manifest_path"]).parent, [], False),
+        (Path(again["manifest_path"]).parent, [], False),
+    ]
+
+
+@pytest.mark.parametrize(
+    "rank,rank0_marked,locally_marked", [(0, False, False), (0, True, True), (1, False, True), (1, True, False)]
+)
+def test_save_hf_eval_snapshot_follows_rank0s_hf_export_completion(
+    tmp_path, single_rank, monkeypatch, rank, rank0_marked, locally_marked
+):
+    protocol = _ready_protocol(tmp_path, monkeypatch)
+    hf_export = tmp_path / "hf" / "6"
+    hf_export.mkdir(parents=True)
+    if locally_marked:
+        (hf_export / HF_EXPORT_COMPLETE_MARKER).touch()
+    exports = []
+
+    def export(materialize):
+        exports.append(True)
+        if rank:
+            raise RuntimeError("peer joined snapshot capture")
+        yield from _buckets(materialize)
+
+    if rank:
+        # Only rank 0 writes the marker; peers receive its answer, whatever their own filesystem view.
+        monkeypatch.setattr(gpu_delta.dist, "get_rank", lambda: rank)
+        monkeypatch.setattr(
+            gpu_delta.dist,
+            "broadcast_object_list",
+            lambda box, **kw: box.__setitem__(0, {"value": rank0_marked}),
+        )
+
+    placement = gpu_delta.UpdateWeightFromGpuDelta.required_placement
+    if rank and rank0_marked:
+        with pytest.raises(RuntimeError, match="peer joined snapshot capture"):
+            protocol.export_eval_snapshot(
+                str(hf_export), 6, export, parallel_state=_PARALLEL_STATE, placement=placement, in_hf_export=True
+            )
+    else:
+        descriptor = protocol.export_eval_snapshot(
+            str(hf_export), 6, export, parallel_state=_PARALLEL_STATE, placement=placement, in_hf_export=True
+        )
+        assert (descriptor is not None) is rank0_marked
+    assert bool(exports) is rank0_marked
+    assert (hf_export / "gpu_delta/READY.json").is_file() is (rank == 0 and rank0_marked)
+
+
+@pytest.mark.parametrize("dedicated_eval", [False, True])
+def test_trainer_records_each_stream_it_starts_for_dedicated_eval(tmp_path, single_rank, monkeypatch, dedicated_eval):
+    models = [SimpleNamespace(name="eval")] if dedicated_eval else []
+    protocol = _ready_protocol(tmp_path, monkeypatch, connect=False, eval_models=models)
+    record = tmp_path / "delta" / "eval-stream-run" / "STREAM"
+    published = []
+    protocol._post_write_hook = lambda args, directory, readers: published.append(
+        (Path(directory), readers, record.read_text() if record.exists() else None)
+    )
+    monkeypatch.setattr(gpu_delta, "compute_custom_function_config", lambda args, path: args)
+    placement = gpu_delta.UpdateWeightFromGpuDelta.required_placement
+
+    descriptor = protocol.export_eval_snapshot(
+        str(tmp_path / "eval"), 1, _buckets, parallel_state=_PARALLEL_STATE, placement=placement
+    )
+
+    if dedicated_eval:
+        # The record names this trainer's stream and passes the hook, complete, before any snapshot of that stream.
+        assert json.loads(record.read_bytes()) == {"stream_id": descriptor["stream_id"]}
+        assert published[0] == (record.parent, [], record.read_text())
+        assert len(published) == 2
+    else:
+        assert not record.parent.exists() and len(published) == 1
+
+
+@pytest.mark.parametrize("failure", ["capture", "stream-setup", "stream-drain", "compression", "peer-compression"])
+def test_failed_snapshot_preserves_baseline_and_previous_recovery_payload(tmp_path, single_rank, monkeypatch, failure):
+    protocol = _ready_protocol(tmp_path, monkeypatch)
+    placement = gpu_delta.UpdateWeightFromGpuDelta.required_placement
+    protocol.export_eval_snapshot(
+        str(tmp_path / "valid"), 1, _buckets, parallel_state=_PARALLEL_STATE, placement=placement
+    )
+    cached, baseline = protocol._recovery_payload, protocol._snapshot
+
+    def export(materialize):
+        yield [("w", torch.tensor([9, 10, 11, 12], dtype=torch.uint8))]
+        if failure == "capture":
+            yield [("w", torch.tensor([13, 14, 15, 16], dtype=torch.uint8))]
+
+    if failure == "stream-setup":
+        protocol._staging_stream = None
+        monkeypatch.setattr(torch.cuda, "Stream", Mock(side_effect=RuntimeError("stream unavailable")))
+    elif failure == "stream-drain":
+        protocol._staging_stream.synchronize.side_effect = RuntimeError("staging failed")
+    elif failure == "compression":
+        monkeypatch.setattr(
+            gpu_delta_encoder.RecoveryPayload, "encode", Mock(side_effect=RuntimeError("encode failed"))
+        )
+    elif failure == "peer-compression":
+        collective_check = gpu_delta._collective_check
+        compression_checks = []
+
+        def fail_peer_once(error, phase):
+            collective_check(error, phase)
+            if phase == "snapshot compression":
+                compression_checks.append(True)
+                if len(compression_checks) == 1:
+                    raise RuntimeError("snapshot compression failed on peer")
+
+        monkeypatch.setattr(gpu_delta, "_collective_check", fail_peer_once)
+    with pytest.raises(RuntimeError, match="snapshot (capture|compression)"):
+        protocol.export_eval_snapshot(
+            str(tmp_path / "failed"), 2, export, parallel_state=_PARALLEL_STATE, placement=placement
+        )
+    assert protocol._snapshot is baseline and baseline["w"].tolist() == [1, 2, 3, 4]
+    assert protocol._recovery_payload is cached and protocol._recovery_step == 1
+    assert cached.raw["w"] == bytes([4, 4, 4, 12])
+    assert protocol._target_step == (2 if failure.endswith("compression") else None)
+    assert not protocol._capture_only and not protocol._uncommitted and protocol._publication_version == 0
+    assert not (tmp_path / "failed/gpu_delta/READY.json").exists()
+    if failure == "peer-compression":
+        protocol.export_eval_snapshot(
+            str(tmp_path / "retry"), 2, export, parallel_state=_PARALLEL_STATE, placement=placement
+        )
+        assert compression_checks == [True, True]  # A local cache hit must not skip the retry collective.
+        assert protocol._recovery_step == 2
+        assert protocol._recovery_payload.raw["w"] == bytes([8, 8, 8, 8])
+        assert (tmp_path / "retry/gpu_delta/READY.json").is_file()
 
 
 @pytest.mark.parametrize("recovery_fails", [False, True], ids=["recovered", "failed-recovery"])
