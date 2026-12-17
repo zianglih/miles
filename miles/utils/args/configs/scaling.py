@@ -23,9 +23,9 @@ class ScalingConfig(BaseConfig):
         Arg(
             help=(
                 "Number of GPUs for a dedicated eval engine fleet. When > 0, eval runs on "
-                "its own engines behind its own router, synced by loading HF checkpoint "
-                "snapshots (never by joining training weight updates). 0 disables the "
-                "fleet and keeps today's shared-engine eval behavior. The fleet's engine "
+                "its own engines behind its own router. These engines load snapshots independently "
+                "of rollout updates, using deltas against the HF base in GPU-delta mode and full HF "
+                "checkpoints otherwise. 0 keeps shared-engine eval. The fleet's engine "
                 "settings inherit every --sglang-* value; override individually with "
                 "--eval-sglang-* (e.g. --eval-sglang-mem-fraction-static 0.9)."
             )
