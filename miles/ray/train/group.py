@@ -492,6 +492,13 @@ class TrainerController:
             max_attempts=RETRY_MAX_ATTEMPTS,
         )
 
+    async def export_eval_snapshot(self, rollout_id: int, path: str) -> None:
+        """Export a dedicated-eval snapshot on one alive trainer cell to avoid file write conflicts."""
+        await retry(
+            lambda _: self._execute_first_alive("export_eval_snapshot", rollout_id=rollout_id, path=path),
+            max_attempts=RETRY_MAX_ATTEMPTS,
+        )
+
     async def update_weights(
         self, info: UpdatableEngines, rollout_id: int | None = None, export_dir: str | None = None
     ) -> WeightUpdateOutput:
