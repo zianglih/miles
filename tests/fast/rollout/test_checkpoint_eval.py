@@ -35,6 +35,10 @@ def make_args(**overrides) -> Namespace:
         sglang_model_routers={"default": ("10.0.0.1", 30000), "eval": ("10.0.0.2", 31000)},
         starts_inference_engines=True,
         inference_runtime_mut_state=InferenceRuntimeMutState(),
+        colocate=False,
+        update_weight_transfer_mode="broadcast",
+        custom_weight_transfer_protocol_path=None,
+        http_lora_ship="path",
     )
     defaults.update(overrides)
     return Namespace(**defaults)
@@ -397,12 +401,18 @@ class FakeManagerActor:
 class FakeActorModel:
     def __init__(self, fail=False):
         self.exports = []
+        self.eval_snapshot_exports = []
         self.fail = fail
 
     async def export_hf(self, rollout_id, path):
         if self.fail:
             raise RuntimeError("export boom")
         self.exports.append((rollout_id, path))
+
+    async def export_eval_snapshot(self, rollout_id, path):
+        if self.fail:
+            raise RuntimeError("export boom")
+        self.eval_snapshot_exports.append((rollout_id, path))
 
 
 @pytest.fixture
@@ -436,11 +446,47 @@ async def test_dispatcher_exports_and_fires(dispatcher_env):
     await dispatcher.dispatch(4)
 
     assert actor_model.exports == [(4, "/dev/shm/eval_hf/step_4")]
+    assert actor_model.eval_snapshot_exports == []
     assert len(manager.eval_calls) == 1
     rollout_id, hf_dir, export_time = manager.eval_calls[0]
     assert (rollout_id, hf_dir) == (4, "/dev/shm/eval_hf/step_4")
     assert export_time is not None
     assert len(dispatcher.pending) == 1
+
+
+async def test_dispatcher_routes_protocol_eval_snapshot_to_export_eval_snapshot(dispatcher_env):
+    from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
+    from miles.utils.args.custom_function import CustomFunctionConfig
+    from miles.utils.function_registry import function_registry
+
+    class _EvalSnapshotProtocol(WeightTransferProtocol):
+        @classmethod
+        def uses_eval_snapshots(cls, args) -> bool:
+            return True
+
+        def connect(self, *args, **kwargs):
+            raise NotImplementedError
+
+        def send_bucket(self, bucket):
+            raise NotImplementedError
+
+    plugin_path = "test_plugins.EvalSnapshotProtocol"
+    manager = FakeManagerActor()
+    actor_model = FakeActorModel()
+    dispatcher, _ = make_dispatcher(
+        dispatcher_env,
+        manager,
+        actor_model,
+        update_weight_transfer_mode="custom",
+        custom_weight_transfer_protocol_path=CustomFunctionConfig(path=plugin_path),
+    )
+
+    with function_registry.temporary(plugin_path, _EvalSnapshotProtocol):
+        await dispatcher.dispatch(4)
+
+    assert actor_model.exports == []
+    assert actor_model.eval_snapshot_exports == [(4, "/dev/shm/eval_hf/step_4")]
+    assert manager.eval_calls[0][:2] == (4, "/dev/shm/eval_hf/step_4")
 
 
 async def test_dispatcher_export_failure_skips(dispatcher_env):

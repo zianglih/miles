@@ -15,12 +15,30 @@ from miles.backends.training_utils.weight_update.protocol_registry import (
     CUSTOM_MODE,
     get_weight_transfer_protocol_path,
 )
-from miles.utils.args.custom_view import compute_custom_function_config
+from miles.utils.args.custom_function import CustomFunctionConfig
+from miles.utils.args.custom_view import ImmutableNamespace, compute_custom_function_config
+from miles.utils.args.runtime_base import BaseLeafConfig
 from miles.utils.function_registry import load_function
 
 if TYPE_CHECKING:
     from miles.backends.training_utils.weight_update.rollout_cell_updater import _RolloutCellUpdater
     from miles.backends.training_utils.weight_update.weights_export import EngineWeightsWriter
+
+
+class EvalSnapshotPinner(ABC):
+    """Pins protocol-native eval snapshots onto the dedicated eval fleet."""
+
+    # Non-idempotent transports (such as XOR deltas) set this False so a lost reply is never blindly replayed.
+    retryable: ClassVar[bool] = True
+
+    @abstractmethod
+    async def pin(
+        self,
+        clients: Sequence[SGLangApiClient],
+        checkpoint_dir: str,
+        weight_version: str,
+        timeout: float,
+    ) -> None: ...
 
 
 class WeightTransferProtocol(ABC):
@@ -60,6 +78,16 @@ class WeightTransferProtocol(ABC):
         ``args`` is the parsed namespace; for a ``--custom-weight-transfer-protocol-path`` class it carries
         the flags of the class's ``config_class``."""
 
+    @classmethod
+    def uses_eval_snapshots(cls, args: Namespace) -> bool:
+        """Whether this protocol exports and pins its own snapshots for the dedicated eval fleet."""
+        return False
+
+    @classmethod
+    def create_eval_snapshot_pinner(cls, args: Namespace) -> EvalSnapshotPinner | None:
+        """Return the fleet-side pinner for dedicated eval, or None to reload HF snapshots from disk."""
+        return None
+
     @abstractmethod
     def connect(
         self,
@@ -98,6 +126,19 @@ class WeightTransferProtocol(ABC):
         update about to run."""
         raise NotImplementedError
 
+    def export_eval_snapshot(
+        self,
+        path: str,
+        weight_version: int,
+        iter_buckets: Callable[..., Iterator[list[tuple[str, torch.Tensor]]]],
+        *,
+        parallel_state: ParallelState,
+        placement: WeightUpdatePlacement,
+        in_hf_export: bool = False,
+    ) -> None:
+        """Export a protocol-native eval snapshot to ``path`` (collective across trainer ranks)."""
+        raise NotImplementedError
+
     def pop_metrics(self) -> dict[str, float]:
         metrics, self.update_weight_metrics = self.update_weight_metrics, {}
         return metrics
@@ -111,9 +152,25 @@ def get_weight_transfer_protocol_class(args: Namespace) -> type[WeightTransferPr
     return protocol_class
 
 
+def _protocol_args(args: Namespace) -> Namespace:
+    if (
+        args.update_weight_transfer_mode == CUSTOM_MODE
+        and isinstance(args, (BaseLeafConfig, ImmutableNamespace))
+        and isinstance(args.custom_weight_transfer_protocol_path, CustomFunctionConfig)
+    ):
+        # Argument resolution moved the class's own flags off args, into the config of its path.
+        return compute_custom_function_config(args, args.custom_weight_transfer_protocol_path)
+    return args
+
+
 def get_weight_transfer_protocol(args: Namespace) -> WeightTransferProtocol:
     protocol_class = get_weight_transfer_protocol_class(args)
-    if args.update_weight_transfer_mode == CUSTOM_MODE:
-        # Argument resolution moved the class's own flags off args, into the config of its path.
-        args = compute_custom_function_config(args, args.custom_weight_transfer_protocol_path)
-    return protocol_class(args)
+    return protocol_class(_protocol_args(args))
+
+
+def protocol_uses_eval_snapshots(args: Namespace) -> bool:
+    return get_weight_transfer_protocol_class(args).uses_eval_snapshots(_protocol_args(args))
+
+
+def get_eval_snapshot_pinner(args: Namespace) -> EvalSnapshotPinner | None:
+    return get_weight_transfer_protocol_class(args).create_eval_snapshot_pinner(_protocol_args(args))
