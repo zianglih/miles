@@ -357,6 +357,10 @@ class TrainRayActor(NodeProbeMixin):
         """Export current weights as an HF checkpoint to ``path`` (eval snapshots)."""
         raise NotImplementedError(f"{type(self).__name__} does not support HF export")
 
+    def export_eval_snapshot(self, rollout_id: int, path: str) -> None:
+        """Export current weights as a dedicated-eval snapshot to ``path`` (HF by default)."""
+        self.export_hf(rollout_id, path)
+
     @abc.abstractmethod
     def update_weights(
         self,

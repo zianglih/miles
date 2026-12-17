@@ -429,3 +429,98 @@ def test_post_save_hook_finalizes_async_save_on_every_rank(
     actor.save_model(rollout_id=3)
 
     assert events == ["finalize", "save", "finalize", *(["hook"] if rank == 0 else [])]
+
+
+class TestProtocolEvalSnapshots:
+    @pytest.mark.parametrize(
+        ("uses_protocol_eval", "save_hf", "replay_dir", "expected_publish_snapshots"),
+        [
+            (False, None, None, True),
+            (True, None, None, False),
+            (True, "/hf/{rollout_id}", None, True),
+            (True, None, "/replay", True),
+        ],
+    )
+    def test_init_training_state_skips_hf_snapshot_publisher_only_when_protocol_owns_all_exports(
+        self,
+        actor_module: ModuleType,
+        monkeypatch: pytest.MonkeyPatch,
+        uses_protocol_eval: bool,
+        save_hf: str | None,
+        replay_dir: str | None,
+        expected_publish_snapshots: bool,
+    ) -> None:
+        recorded: list[dict[str, bool]] = []
+        actor = object.__new__(actor_module.MegatronTrainRayActor)
+        actor.args = SimpleNamespace(
+            debug_train_only=False,
+            save_hf=save_hf,
+            eval_uses_snapshots=True,
+            eval_hf_dir="/eval",
+            check_weight_update_replay_dir=replay_dir,
+        )
+        monkeypatch.setattr(actor_module, "protocol_uses_eval_snapshots", lambda _args: uses_protocol_eval)
+        actor._init_weight_updater_and_publisher = lambda **kwargs: recorded.append(kwargs)
+
+        actor._init_training_state()
+
+        assert recorded == [{"update_weights": True, "publish_snapshots": expected_publish_snapshots}]
+
+    def test_export_eval_snapshot_delegates_to_weight_updater_when_protocol_provides_snapshots(
+        self, actor_module: ModuleType, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        actor = object.__new__(actor_module.MegatronTrainRayActor)
+        actor.args = SimpleNamespace(offload_train=False)
+        actor._heartbeat = Mock()
+        actor.weight_updater = Mock()
+        actor._get_actor_weight_version = lambda: 12
+        actor.export_hf = Mock()
+        monkeypatch.setattr(actor_module, "protocol_uses_eval_snapshots", lambda _args: True)
+
+        actor.export_eval_snapshot(rollout_id=4, path="/eval/step_4")
+
+        actor.weight_updater.export_eval_snapshot.assert_called_once_with("/eval/step_4", 12)
+        actor.export_hf.assert_not_called()
+
+    def test_export_eval_snapshot_falls_back_to_export_hf_for_standard_protocols(
+        self, actor_module: ModuleType, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        actor = object.__new__(actor_module.MegatronTrainRayActor)
+        actor.args = SimpleNamespace(offload_train=False)
+        actor.export_hf = Mock()
+        monkeypatch.setattr(actor_module, "protocol_uses_eval_snapshots", lambda _args: False)
+
+        actor.export_eval_snapshot(rollout_id=4, path="/eval/step_4")
+
+        actor.export_hf.assert_called_once_with(4, "/eval/step_4")
+
+    def test_save_model_writes_companion_eval_snapshot_in_save_hf_reuse_mode(
+        self, actor_module: ModuleType, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        actor = object.__new__(actor_module.MegatronTrainRayActor)
+        actor.args = SimpleNamespace(
+            debug_rollout_only=False,
+            save_hf="/ckpt/hf/step_{rollout_id}",
+            eval_hf_dir=None,
+            offload_train=False,
+            custom_megatron_post_save_hook_path=None,
+            backend=SimpleNamespace(async_save=False, save="/ckpt", mutable=nullcontext),
+        )
+        actor.role = "actor"
+        actor._heartbeat = Mock()
+        actor.model = actor.optimizer = actor.opt_param_scheduler = actor.adapter_slots = None
+        actor.snapshot_publisher = object()
+        actor.weight_updater = Mock()
+        actor._get_actor_weight_version = lambda: 9
+        actor._schedule_first_rollout = None
+        actor._async_save_root = actor._unsynced_save = None
+        monkeypatch.setattr(actor_module, "save", Mock())
+        monkeypatch.setattr(actor_module, "save_hf_model", Mock())
+        monkeypatch.setattr(actor_module, "is_lora_model", lambda _model: True)
+        monkeypatch.setattr(actor_module, "is_empty_async_queue", lambda: True)
+        monkeypatch.setattr(actor_module, "maybe_finalize_async_save", Mock())
+        monkeypatch.setattr(actor_module, "protocol_uses_eval_snapshots", lambda _args: True)
+
+        actor.save_model(rollout_id=5)
+
+        actor.weight_updater.export_eval_snapshot.assert_called_once_with("/ckpt/hf/step_5", 9, in_hf_export=True)

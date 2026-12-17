@@ -53,6 +53,7 @@ from miles.backends.training_utils.replay.data import (
 )
 from miles.backends.training_utils.types import TrainStepOutput
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
+from miles.backends.training_utils.weight_update.protocol import protocol_uses_eval_snapshots
 from miles.backends.training_utils.weight_update.snapshot_publisher import SnapshotPublisher
 from miles.backends.training_utils.weight_update.updater import WeightUpdater
 from miles.ray.rollout.inference_controller import UpdatableEngines
@@ -337,9 +338,12 @@ class MegatronTrainRayActor(TrainRayActor):
 
     def _init_training_state(self) -> None:
         args = self.args
+        publish_snapshots = exports_hf_snapshots(args) and not (
+            protocol_uses_eval_snapshots(args) and args.save_hf is None and args.check_weight_update_replay_dir is None
+        )
         self._init_weight_updater_and_publisher(
             update_weights=not args.debug_train_only,
-            publish_snapshots=exports_hf_snapshots(args),
+            publish_snapshots=publish_snapshots,
         )
 
     def _init_weight_updater_and_publisher(self, *, update_weights: bool, publish_snapshots: bool) -> None:
@@ -1050,6 +1054,14 @@ class MegatronTrainRayActor(TrainRayActor):
                 publisher=self.snapshot_publisher,
                 adapter_slots=self.adapter_slots,
             )
+            if self.args.eval_hf_dir is None and protocol_uses_eval_snapshots(self.args):
+                assert self.weight_updater is not None, "protocol eval snapshot export requires a weight updater"
+                with torch_memory_saver.disable() if self.args.offload_train else nullcontext():
+                    self.weight_updater.export_eval_snapshot(
+                        self.args.save_hf.format(rollout_id=rollout_id),
+                        self._get_actor_weight_version(),
+                        in_hf_export=True,
+                    )
 
         # Megatron's async-save finalize is collective, so every rank must call it before rank 0 runs the hook.
         if force_sync or self.args.custom_megatron_post_save_hook_path is not None:
@@ -1091,6 +1103,18 @@ class MegatronTrainRayActor(TrainRayActor):
             path=path,
             raise_on_error=True,
         )
+
+    @with_logs
+    @timer
+    def export_eval_snapshot(self, rollout_id: int, path: str) -> None:
+        """Export a protocol-native eval snapshot to ``path`` when the protocol provides one, else HF."""
+        if not protocol_uses_eval_snapshots(self.args):
+            self.export_hf(rollout_id, path)
+            return
+        self._heartbeat.bump()
+        assert self.weight_updater is not None, "protocol eval snapshot export requires a weight updater"
+        with torch_memory_saver.disable() if self.args.offload_train else nullcontext():
+            self.weight_updater.export_eval_snapshot(path, self._get_actor_weight_version())
 
     def _named_actor_weights(self, *, translate_gpu_to_cpu: bool = False, include_model_companion: bool = False):
         return named_params_and_buffers(
