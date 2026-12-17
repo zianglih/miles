@@ -25,11 +25,7 @@ import torch.distributed as dist
 from miles_gpu_delta.trainer import client as gpu_delta_client
 from miles_gpu_delta.trainer import metrics as gpu_delta_metrics
 from miles_gpu_delta.trainer import session as gpu_delta_session
-from miles_gpu_delta.trainer.eval import (
-    EvalSnapshotUpdater,
-    record_eval_stream,
-    uses_gpu_delta_eval,
-)
+from miles_gpu_delta.trainer.eval import EvalSnapshotUpdater, record_eval_stream, uses_gpu_delta_eval
 from miles_gpu_delta.trainer.weights_export import GPU_DELTA_FORMAT, GpuDeltaWeightsWriter
 from miles_gpu_delta.utils import encoder as gpu_delta_encoder
 from miles_gpu_delta.utils import publication as gpu_delta_publication
