@@ -10,6 +10,8 @@ from miles_gpu_delta.utils.publication import (
     configured_skip_payload_hash,
 )
 
+from miles.backends.sglang_utils.arguments import collect_eval_sglang_overrides
+
 
 def _validate_load_formats(load_format, draft_load_format=None):
     if load_format not in ADMITTED_LOAD_FORMATS:
@@ -21,6 +23,9 @@ def _validate_load_formats(load_format, draft_load_format=None):
 
 def validate_gpu_delta_args(args):
     """Validate the effective launch configuration after custom overrides."""
+    assert not (
+        args.debug_train_only and args.eval_num_gpus > 0
+    ), "Dedicated GPU-delta eval requires a live trainer snapshot publisher"
     assert args.update_weight_delta_encoding == "xor", "GPU delta supports only --update-weight-delta-encoding xor"
     assert not args.colocate, "GPU delta requires separate training and rollout GPUs"
     assert not args.offload_rollout, "GPU delta requires resident original rollout weight storage"
@@ -46,4 +51,12 @@ def validate_gpu_delta_args(args):
     configured_skip_payload_hash()
     configured_keep_hf_base()
     assert not args.mtp_num_layers, "GPU delta requires a static receiver MTP draft"
-    _validate_load_formats(args.sglang_load_format, args.sglang_speculative_draft_load_format)
+    target_format = args.sglang_load_format
+    draft_format = args.sglang_speculative_draft_load_format
+    _validate_load_formats(target_format, draft_format)
+    # An absent --eval-sglang-* value inherits the --sglang-* one.
+    eval_overrides = collect_eval_sglang_overrides(args)
+    _validate_load_formats(
+        eval_overrides.get("load_format", target_format),
+        eval_overrides.get("speculative_draft_load_format", draft_format),
+    )

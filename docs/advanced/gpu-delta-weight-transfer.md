@@ -46,17 +46,21 @@ Enable GPU-delta via Miles's custom weight-transfer protocol mode:
 - `--update-weight-disk-dir` must be visible to every trainer and serving rank. For
   storage without cross-host visibility, set `--custom-update-weight-post-write-path`:
   every trainer rank runs it once each GPU-delta directory the trainer writes is complete
-  and before any reader opens it (updates, replacement recovery, and engine weights
-  exports after their `READY.json`). Its `rollout_engines` argument is empty for
-  engine weights exports, which no connected rollout engine reads.
+  and before any reader opens it (updates, replacement recovery, eval stream records and
+  snapshots, and engine weights exports after their `READY.json`). Its `rollout_engines`
+  argument is empty for eval and engine weights exports, which no connected rollout engine
+  reads.
 - Launch validation (`UpdateWeightFromGpuDelta.validate_args`, delegating to
   `miles_gpu_delta.utils.admission.validate_gpu_delta_args`) requires separate training
   and rollout GPUs, the direct Megatron exporter, `--pause-generation-mode retract`
   (default) or `in_place` and a static MTP draft, and rejects LoRA, PD,
-  `--check-weight-update-equal` and trainer fault tolerance.
-  Rollout weights must stay resident (no `--offload-rollout`). Supported serving layouts
-  and parallelism are part of the receiver contract.
-- The dedicated eval fleet loads standard HF snapshots like every other transfer mode.
+  `--check-weight-update-equal`, trainer fault tolerance, `--debug-train-only` with
+  `--eval-num-gpus`, and dummy target or draft load formats on either rollout or dedicated
+  eval engines. Rollout weights must stay resident (no `--offload-rollout`). Supported
+  serving layouts and parallelism are part of the receiver contract.
+- When `--eval-num-gpus` is set, dedicated eval engines pin immutable HF-relative GPU-delta
+  snapshots through `WeightTransferProtocol`'s eval snapshot hooks instead of exporting and
+  reloading full HF safetensors checkpoints.
 
 The codecs are `gap-zstd` (default), `gap`, `bitcomp-zstd`, `bitcomp`, `snappy-zstd`,
 `lz4-zstd` and `lz4`. `*-zstd` wraps the inner codec with GPU Zstd on the trainer and CPU
@@ -235,6 +239,33 @@ shards, `catalog.json`, `metadata.safetensors`, `manifest.json`, and `READY.json
 the checkpointer's `weights` directory once the update finishes, without running a second
 export or touching the live rollout stream. Ship the completed directory together with
 the unchanged HF base that both sides trust.
+
+## Dedicated eval snapshots
+
+With `--eval-num-gpus > 0`, `UpdateWeightFromGpuDelta` opts into Miles's protocol-backed
+eval snapshot hooks (`uses_eval_snapshots`, `export_eval_snapshot`, and
+`create_eval_snapshot_pinner`). Instead of writing and reloading full HF safetensors shards
+at every eval point:
+
+- The trainer publishes an immutable HF-relative publication under
+  `<update-weight-disk-dir>/<stream_id>/eval-<uuid>` (reusing the committed snapshot and any
+  cached recovery payload at the same `weight_version`), records this launch's `stream_id`
+  under `<update-weight-disk-dir>/eval-stream-<run_uuid>/STREAM`, and writes a small
+  `gpu_delta/READY.json` descriptor into the eval staging directory (`--eval-hf-dir`) or
+  alongside a completed `--save-hf` export when `--eval-hf-dir` is unset.
+- Without `--save-hf` or `--check-weight-update-replay-dir`, the trainer skips constructing
+  the extra HF `SnapshotPublisher` iterator.
+- `EvalSnapshotUpdater` validates each snapshot's manifest SHA-256, anchor identity
+  (`--hf-checkpoint`), and run stream record before contacting engines. When moving an eval
+  engine from a previous snapshot to a new one, it XOR-cancels the prior immutable mask with
+  `reverse=True` back to the HF base and then applies the new mask using the receiver's
+  default retract-and-flush pause mode. Initial pre-training eval against `--hf-checkpoint`
+  only updates the serving version on fresh base engines without reading a snapshot.
+- `EvalDispatcher`'s snapshot ring GC reclaims only the `gpu_delta/READY.json` staging
+  directory; the immutable publications stay under `<update-weight-disk-dir>/<stream_id>/`
+  so subsequent pins can always cancel the last applied mask. Because XOR apply is
+  non-idempotent, `EvalSnapshotUpdater.retryable = False` prevents blind retry after a lost
+  reply.
 
 ## Training metrics
 

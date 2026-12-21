@@ -25,6 +25,7 @@ import torch.distributed as dist
 from miles_gpu_delta.trainer import client as gpu_delta_client
 from miles_gpu_delta.trainer import metrics as gpu_delta_metrics
 from miles_gpu_delta.trainer import session as gpu_delta_session
+from miles_gpu_delta.trainer.eval import EvalSnapshotUpdater, record_eval_stream, uses_gpu_delta_eval
 from miles_gpu_delta.trainer.weights_export import GPU_DELTA_FORMAT, GpuDeltaWeightsWriter
 from miles_gpu_delta.utils import encoder as gpu_delta_encoder
 from miles_gpu_delta.utils import publication as gpu_delta_publication
@@ -40,6 +41,7 @@ from miles.utils import async_utils
 from miles.utils.args.custom_view import compute_custom_function_config
 from miles.utils.distributed_utils import get_gloo_group
 from miles.utils.function_registry import load_function
+from miles.utils.hf_utils.config import HF_EXPORT_COMPLETE_MARKER
 from miles.utils.test_utils.fault_injector.controller import reach_fault_hook
 from miles.utils.test_utils.fault_injector.models import FaultHookName
 
@@ -125,6 +127,14 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
     def validate_args(cls, args):
         validate_gpu_delta_args(args)
 
+    @classmethod
+    def uses_eval_snapshots(cls, args) -> bool:
+        return uses_gpu_delta_eval(args)
+
+    @classmethod
+    def create_eval_snapshot_pinner(cls, args) -> EvalSnapshotUpdater | None:
+        return EvalSnapshotUpdater(args) if cls.uses_eval_snapshots(args) else None
+
     def __init__(self, args):
         self._encoder_pool = None
         self._raw_pool = None
@@ -162,6 +172,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         self._plan = {}
         self._kimi_k3_linear_num_heads = None
         self._capturing = False
+        self._capture_only = False
         self._baseline_captured = False
         self._base_stream_id = None
         self._publication_version = 0
@@ -230,6 +241,8 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             for engine_id, i in zip(self._receivers.engine_ids, active, strict=True)
             if descriptions[i]["participants"][0]["version"] != 0
         }
+        if self._baseline_captured:
+            self._record_eval_stream()
 
     def initialize_export(self, parallel_state, placement):
         """Initialize producer ownership, the canonical plan and the recovery encoder before any receiver contact."""
@@ -355,15 +368,21 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             raise
         return True
 
-    def _capture_buckets(self, iter_buckets):
-        """Read the HF prior of every tensor this rank owns, in one traversal of the export."""
-        self._capturing = True
+    def _capture_buckets(self, iter_buckets, baseline=True, stage=False):
+        """Read the HF prior and/or stage exported bytes in one traversal."""
+        self._capturing, self._capture_only = baseline, stage
         try:
             with ExitStack() as cleanup:
                 try:
-                    self._read_baseline = gpu_delta_publication.make_checkpoint_reader(self.args.hf_checkpoint)
-                    self._checkpoint_locations = getattr(self._read_baseline, "_locations", None)
-                    cleanup.callback(self._read_baseline.close)
+                    # Local expert callbacks can own tensors even when is_sender is false.
+                    if baseline:
+                        self._read_baseline = gpu_delta_publication.make_checkpoint_reader(self.args.hf_checkpoint)
+                        self._checkpoint_locations = getattr(self._read_baseline, "_locations", None)
+                        cleanup.callback(self._read_baseline.close)
+                    if stage:
+                        if self._staging_stream is None:
+                            self._staging_stream = torch.cuda.Stream(device=torch.cuda.current_device())
+                        cleanup.callback(self._staging_stream.synchronize)
                 except Exception as error:
                     # Finish the export collectives even if this owner's local setup failed.
                     self.record_export_error(error)
@@ -373,12 +392,12 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                 if self._error is not None:
                     raise self._error
         finally:
-            self._capturing = False
+            self._capturing = self._capture_only = False
             self._read_baseline = None
 
     def _capture_baseline(self, iter_buckets):
         with _collective_phase("baseline capture"):
-            self._capture_buckets(iter_buckets)
+            self._capture_buckets(iter_buckets, baseline=True, stage=False)
             self._prepare_gpu_schedule()
         inventory = _gather_all(list(self._snapshot))
         names = [name for shard in inventory for name in shard]
@@ -402,13 +421,28 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                 len(names),
                 self._stream_id,
             )
+        self._record_eval_stream()
+
+    def _record_eval_stream(self):
+        if uses_gpu_delta_eval(self.args):
+            directory = _on_root(
+                lambda: record_eval_stream(self.args.update_weight_disk_dir, self.args.run_uuid, self._stream_id)
+            )
+            if directory is not None:
+                self._after_write(directory, ())
 
     def _reserve_version(self, source_step):
+        # An eval export can precede a sync or be the only export of a step.
         # Never hand a different snapshot an already published coordinate.
         if self._reserved_step != source_step:
             self._reserved_version += 1
             self._reserved_step = source_step
         return self._reserved_version
+
+    def _snapshot_version(self, source_step):
+        if self._snapshot_step == source_step:
+            return self._publication_version
+        return self._reserve_version(source_step)
 
     def _declare_receiver_baseline(self):
         # Fresh-launch receivers start on the immutable HF prior. Wait for every engine's
@@ -512,7 +546,8 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                         destination.copy_(flat, non_blocking=True)
                         # Keep each source allocation alive through its D2H read.
                         flat.record_stream(self._staging_stream)
-                self._enqueue_ready_batches(staged)
+                if not self._capture_only:
+                    self._enqueue_ready_batches(staged)
             except Exception as error:
                 self._error = error
 
@@ -821,6 +856,64 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         _on_root(lambda: gpu_delta_publication.write_checkpoint_ready(directory, descriptor), broadcast_value=False)
         # No rollout engine reads it, so the hook gets no readers.
         self._after_write(directory, ())
+
+    def _capture_current(self, iter_buckets):
+        # A failed capture must never leave an older identity attached to
+        # buffers that now contain only part of the new target.
+        self._target_step = None
+        self._seen.clear()
+        with _collective_phase("snapshot capture"):
+            self._capture_buckets(iter_buckets, baseline=False, stage=True)
+            if self._seen != self._snapshot.keys():
+                raise ValueError("Snapshot export omitted owner tensors")
+
+    def _capture_recovery_payload(self, weight_version, iter_buckets):
+        """Reuse the same HF-relative bytes for engine weights export, eval and receiver recovery."""
+        if self._uncommitted:
+            raise RuntimeError("Cannot export a GPU-delta snapshot during incomplete activation")
+        if self._recovery_step == weight_version:
+            return
+        self._error, self._seen = None, set()
+        if not self._baseline_captured:
+            self._capture_baseline(iter_buckets)
+        if self._snapshot_step == weight_version:
+            target = self._snapshot
+        elif self._target_step == weight_version:
+            target = self._next_snapshot
+        else:
+            self._capture_current(iter_buckets)
+            self._target_step = weight_version
+            target = self._next_snapshot
+        self._cache_recovery_payload(target, weight_version, collective=True)
+
+    def export_eval_snapshot(
+        self, path, weight_version, iter_buckets, *, parallel_state, placement, in_hf_export=False
+    ):
+        """Publish an immutable HF-relative eval snapshot without contacting receivers.
+
+        With ``in_hf_export``, ``path`` holds this step's HF export, which eval skips unless it completed. Only rank 0
+        writes its completion marker, so every rank follows rank 0, and an incomplete export gets no snapshot.
+        """
+        if in_hf_export and not _on_root(lambda: (Path(path) / HF_EXPORT_COMPLETE_MARKER).exists()):
+            return None
+        self.initialize_export(parallel_state, placement)
+        self._capture_recovery_payload(weight_version, iter_buckets)
+        # Only the controller's selected trainer exports eval. It may have taken over before its first sync.
+        self._record_eval_stream()
+        # Payloads share the rollout publication lifetime. Eval queue GC owns
+        # only the small descriptor, so later snapshots can still cancel this one.
+        directory = self._stream_dir / f"eval-{_on_root(lambda: uuid.uuid4().hex)}"
+        descriptor = self._publish_recovery(directory, self._snapshot_version(weight_version))
+        # The dedicated eval engines that read it are not this trainer's clients.
+        self._after_write(directory, ())
+
+        def complete():
+            snapshot = Path(path) / "gpu_delta"
+            snapshot.mkdir(parents=True, exist_ok=True)
+            gpu_delta_publication.write_checkpoint_ready(snapshot, descriptor)
+
+        _on_root(complete, broadcast_value=False)
+        return descriptor
 
     def _activate_subset(self, publication, engine_ids, weight_version, pause_mode=None):
         selected = set(engine_ids)
