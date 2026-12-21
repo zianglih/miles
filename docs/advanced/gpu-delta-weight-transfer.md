@@ -44,11 +44,14 @@ Enable GPU-delta via Miles's custom weight-transfer protocol mode:
   engines load with a standard load format; dummy loading is rejected. Both sides trust
   this prior, so no model-sized baseline fingerprint is computed.
 - `--update-weight-disk-dir` must be visible to every trainer and serving rank. For
-  storage without cross-host visibility, set `--custom-update-weight-post-write-path`:
-  every trainer rank runs it once each GPU-delta directory the trainer writes is complete
-  and before any reader opens it (updates, replacement recovery, and engine weights
-  exports after their `READY.json`). Its `rollout_engines` argument is empty for
-  engine weights exports, which no connected rollout engine reads.
+  storage without cross-host visibility (such as cross-cluster or non-shared storage), set
+  `--custom-update-weight-post-write-path`: every trainer rank runs it once each GPU-delta
+  directory the trainer writes is complete and before any reader opens it (updates,
+  replacement recovery, and engine weights exports after their `READY.json`). Its
+  `rollout_engines` argument is empty for engine weights exports, which no connected
+  rollout engine reads. To overlap replication with shard writing and hashing, pass a
+  `StreamingPostWriteHook` subclass or the built-in
+  `miles_gpu_delta.trainer.bulk_sync.post_write_hook` (see below).
 - Launch validation (`UpdateWeightFromGpuDelta.validate_args`, delegating to
   `miles_gpu_delta.utils.admission.validate_gpu_delta_args`) requires separate training
   and rollout GPUs, the direct Megatron exporter, `--pause-generation-mode retract`
@@ -236,6 +239,121 @@ the checkpointer's `weights` directory once the update finishes, without running
 export or touching the live rollout stream. Ship the completed directory together with
 the unchanged HF base that both sides trust.
 
+## Cross-cluster and non-shared-storage streaming
+
+When trainer and rollout clusters do not share a POSIX filesystem, replicating a sealed
+publication sequentially after every trainer rank finishes encoding adds a full WAN or
+storage round-trip to the update critical path. Because `PublicationWriter` opens each
+`owner-XXXXX.bin` exclusively and appends bytes monotonically, `UpdateWeightFromGpuDelta`
+supports an optional overlapped lifecycle via `StreamingPostWriteHook`
+(`miles_gpu_delta.trainer.bulk_sync`):
+
+1. `on_write_start(args, directory, owner_files)` runs inside `begin_sync()` right after
+   `PublicationWriter` creates `directory`, before the collective publication-setup check,
+   passing the host-local `owner-XXXXX.bin` filenames discovered once via hostname
+   all-gather. The existing setup collective guarantees every node's local streaming
+   session is open before any rank can seal a shard.
+2. `on_shard_sealed(args, directory, filename)` runs on each rank inside `_publish()`
+   immediately after `finish_shard()` flushes, fsyncs and closes `owner-XXXXX.bin`, before
+   the root shard gather. Fast ranks flush and commit their shard tails while straggler
+   ranks finish encoding/hashing and before global rank 0 seals `catalog.json`,
+   `metadata.safetensors` and `manifest.json`.
+3. `__call__(args, directory, readers)` runs on every rank once the publication directory
+   is complete and before any rollout engine opens it. When the hook returns a dict with
+   `hook_wall_s` and/or `pre_seal_pct` (and not `skipped=True`), `UpdateWeightFromGpuDelta`
+   records `perf/gpu_delta/post_write_wall_s` and `perf/gpu_delta/post_write_pre_seal_pct`
+   (or `perf/gpu_delta/recovery_post_write_wall_s` on replacement recovery) without
+   clobbering ordinary update metrics.
+4. `on_write_abort(args, directory)` runs best-effort on every rank if `begin_sync()`,
+   `after_base_weights()`, or `_publish()` shard sealing fails before `__call__`, so
+   transport sessions are released without masking the underlying write error.
+
+Plain-function hooks remain completely unaffected. Replacement recovery
+(`_recovery_descriptor()`) and checkpoint exports (`publish_committed_weights()`) invoke
+only `__call__` without `on_write_start` / `on_shard_sealed`.
+
+### Built-in multi-node sidecar coordinator
+
+`miles_gpu_delta.trainer.bulk_sync.post_write_hook` (`BulkSyncPostWriteHook`) implements
+`StreamingPostWriteHook` against a node-local sidecar daemon listening on a Unix domain
+socket:
+
+```bash
+--custom-update-weight-post-write-path miles_gpu_delta.trainer.bulk_sync.post_write_hook
+```
+
+- **Host-grouped topology:** resolves node membership once per process group via hostname
+  `all_gather_object`, electing one `local_rank == 0` coordinator per host/pod regardless
+  of whether `LOCAL_WORLD_SIZE` is set or ranks are non-contiguous.
+- **Overlapped streaming + automatic warm fallback:** `multinode-stream` (default) opens a
+  deterministic node-local session on `on_write_start`, notifies each sealed shard via
+  `on_shard_sealed`, drains every node's stream in `__call__` (uploading non-marker
+  sidecars on node 0), gathers completion status across all ranks on Gloo, lets global
+  rank 0 atomically commit `ATOMIC_MARKERS` (`manifest.json`, `READY.json`, `STREAM`)
+  **last** only if every node succeeded, and broadcasts the cluster summary (including
+  `pre_seal_pct`) to every rank before returning. Publications that did not open a session
+  (recovery or `GPU_DELTA_BULK_MODE=multinode-warm`) automatically fall back to 2-phase
+  warm transfer over the same sidecar. Non-rollout publications (`readers=[]`) are skipped
+  by default (aborting any pre-started session) unless `GPU_DELTA_BULK_SYNC_NON_ROLLOUT=1`.
+- **Opt-in cluster WAN budget pacing:** when `GPU_DELTA_BULK_CLUSTER_BUDGET_GBPS` (and
+  optionally a separate lower `GPU_DELTA_BULK_WARM_CLUSTER_BUDGET_GBPS` for bursty 2-phase
+  warm transfers) is set, the hook dynamically computes per-stream pacing
+  `round((budget_gbps * 1000) / (num_nodes * streams_per_node))` clamped to `[100, 5000]`
+  Mbit/s and passes `pace_mbps` on each request so per-stream egress automatically scales
+  with trainer node count. Leave both unset to let the sidecar use its own default, or set
+  `GPU_DELTA_BULK_PACE_MBPS` (`0` = unpaced, `>0` = fixed Mbit/s, `-1` = auto).
+
+| Environment variable | Default | Purpose |
+|---|---|---|
+| `GPU_DELTA_BULK_MODE` | `multinode-stream` | `multinode-stream`, `multinode-warm`, or `none` |
+| `GPU_DELTA_BULK_SOCKET` | `/var/run/miles-gpu-delta/bulk-agent.sock` | Node-local sidecar Unix domain socket |
+| `GPU_DELTA_BULK_STREAMS` | `16` | Concurrent transport streams per trainer node |
+| `GPU_DELTA_BULK_CHUNK_MB` | `32` | Chunk size in MiB for shard streaming/sending |
+| `GPU_DELTA_BULK_SAFETY_MARGIN_MB` | `4` | Trailing bytes withheld from pre-seal streaming until `seal-file` |
+| `GPU_DELTA_BULK_CLUSTER_BUDGET_GBPS` | unset | Optional aggregate cluster WAN egress budget (Gbit/s) for auto-pacing |
+| `GPU_DELTA_BULK_WARM_CLUSTER_BUDGET_GBPS` | unset | Optional separate cluster WAN budget (Gbit/s) for 2-phase warm fallback |
+| `GPU_DELTA_BULK_PACE_MBPS` | unset | Explicit per-stream cap in Mbit/s (`0` unpaced, `>0` fixed, `-1` auto) |
+| `GPU_DELTA_BULK_FSYNC` | `0` | Request remote receiver `fsync` before atomic rename |
+| `GPU_DELTA_BULK_SYNC_NON_ROLLOUT` | `0` | Also sync publications with empty `readers` (e.g. engine weights export) |
+| `GPU_DELTA_BULK_TIMEOUT_S` | `300` | Per-request Unix-socket HTTP timeout in seconds |
+
+### Sidecar HTTP-over-Unix-socket contract and receiver invariants
+
+Any sidecar agent speaking JSON over the Unix socket can back `BulkSyncPostWriteHook` by
+implementing six endpoints:
+
+- `GET /healthz` -> `{"ok": true, ...}`
+- `POST /stream/start` (`id`, `dir`, `files`, `streams`, `chunk_mb`, `safety_margin_mb`,
+  `fsync`, optional `pace_mbps`)
+- `POST /stream/seal-file` (`id`, `file`)
+- `POST /stream/finish` (`id`, optional `extra_files`) -> returns at least `bytes` and
+  optionally `pre_seal_bytes`, `pre_seal_pct`, `stream_wall_s`
+- `POST /stream/abort` (`id`)
+- `POST /send` (`dir`, `streams`, `chunk_mb`, `manifest_last`, `fsync`, optional `files`,
+  `exclude`, `pace_mbps`) -> returns at least `bytes`
+
+Production sidecar and receiver implementations should enforce the following invariants:
+
+- **Pre-seal safety frontier & non-blocking queue dispatch:** while a shard is unsealed,
+  dispatch only complete chunks behind `stat_size - safety_margin_bytes`; treat `cur_size`
+  as final only after `seal-file` has been recorded *prior* to `stat`, fail fast if a
+  sealed file does not exist, and enqueue chunk tasks outside the session mutex so large
+  backlogs cannot deadlock scanner and worker threads.
+- **No hole corruption on reaped temp files:** write incoming chunks into per-attempt
+  `.tmp.<nonce>` files, pass `O_CREATE` only on prepare (rejecting unprepared or
+  idle-reaped chunk writes with HTTP `404`), verify expected final byte size (and optional
+  SHA-256) before atomic rename on commit, and commit `manifest.json` / `READY.json` /
+  `STREAM` strictly last after all trainer nodes finish Phase 1.
+- **Multi-receiver striping and bounded failover:** rotate the remote receiver endpoint
+  ring by node rank, stripe files across healthy receivers, and limit per-file failover to
+  transport errors and HTTP `5xx` (treating `4xx` and local file read errors as
+  immediately fatal and capping retries at the number of endpoints). Run health probes
+  outside the session mutex, support `/stream/abort` plus idle session reaping and
+  `SIGTERM` cleanup.
+- **Transport pacing and storage isolation:** apply runtime per-request `SO_MAX_PACING_RATE`
+  (checking `setsockopt` errors rather than silently sending unpaced), enforce mTLS, mount
+  only allowlisted destination subtrees, and reject relative paths and symlink escapes.
+
 ## Training metrics
 
 Successful updates populate `perf/gpu_delta/*` on the protocol for the actor's step log
@@ -268,6 +386,7 @@ is added. Distributions have `/min`, `/p50` and `/max`.
 | `coordinator_activation_s` | Trainer-side await of all engine requests; no global phases are inferred from overlapping engine lifetimes |
 | `activation_join_s` | This trainer's wait, after publication and any recovery compression, for the settled activation summary |
 | `recovery_owner_encode_s`, `recovery_load_s` | This owner's HF-relative recovery compression during the update (zero when none); activation of replacement engines, present only when replacements exist |
+| `post_write_wall_s`, `post_write_pre_seal_pct`, `recovery_post_write_wall_s` | Post-write hook wall time and percentage of replicated bytes streamed before shard sealing (when a post-write hook reports them); separate wall time for replacement recovery without overwriting the ordinary update's post-write metrics |
 | `producer_ranks`, `producer_prefix_{producer_wall_s,export_staging_wait_s,encoding_tail_wait_s,owner_seal_s}` | Owner count and per-owner prefixes that end at the existing pre-publication owner gather, before receiver activation: publication setup to sealed shard, the final export D2H fence, the encoding, finalization and write tail after export, and shard sealing |
 | `payload_{tensor_count,canonical_bytes,changed_bytes,raw_tensor_count,raw_changed_tensors,raw_bytes,matrix_inner_arena_bytes,matrix_payload_bytes}` | Owner payload totals; see below |
 | `trainer_logging_rank`, `trainer_logging_rank_blocked_s` | The logging trainer's rank and its interval from publication setup in `begin_sync`, after any baseline capture and codec selection, through the existing final trainer barrier. It excludes actor reconnect/cleanup and controller orchestration and is not an all-trainer maximum |

@@ -25,6 +25,7 @@ import torch.distributed as dist
 from miles_gpu_delta.trainer import client as gpu_delta_client
 from miles_gpu_delta.trainer import metrics as gpu_delta_metrics
 from miles_gpu_delta.trainer import session as gpu_delta_session
+from miles_gpu_delta.trainer.bulk_sync import StreamingPostWriteHook, resolve_node_topology
 from miles_gpu_delta.trainer.weights_export import GPU_DELTA_FORMAT, GpuDeltaWeightsWriter
 from miles_gpu_delta.utils import encoder as gpu_delta_encoder
 from miles_gpu_delta.utils import publication as gpu_delta_publication
@@ -197,11 +198,13 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         self._gpu_batch_count = 0
         self._host_tail_bytes = 0
         self._writer = None
+        self._version_dir = None
         self._encoding_jobs = []
         self._encoding_started = None
         self._direct_gpu.clear()
         self._direct_gpu_bytes = 0
         self._batch_remaining = [len(names) for names in self._gpu_batch_names]
+        self._post_write_metrics = {}
 
     def connect(
         self,
@@ -328,6 +331,9 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         self._target_version = self._reserve_version(self._source_step)
         self._started = time.monotonic()
         self._version_dir = self._stream_dir / f"weight_v{self._target_version:06d}"
+        if isinstance(self._post_write_hook, StreamingPostWriteHook):
+            # Resolve and cache host-grouped topology while all ranks are in lockstep before local setup.
+            resolve_node_topology()
         try:
             if self._staging_stream is None:
                 self._staging_stream = torch.cuda.Stream(device=torch.cuda.current_device())
@@ -343,6 +349,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                 frame_bytes=self._gpu_encoder.frame_bytes,
                 codec=self.codec,
             )
+            self._notify_write_start(self._version_dir)
             if self._gpu_batch_names and self._encoder_pool is None:
                 self._encoder_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gpu-delta-encode")
         except Exception as error:
@@ -352,6 +359,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         except Exception:
             if self._writer is not None:
                 self._writer.close()
+            self._notify_write_abort(self._version_dir)
             raise
         return True
 
@@ -709,6 +717,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             _collective_check(self._error, "encoding")
         except Exception:
             self._writer.close()
+            self._notify_write_abort(self._version_dir)
             raise
         self._target_step = self._source_step
 
@@ -787,13 +796,47 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
 
         return self._seal_shards(directory, write_owner, "recovery publication")
 
-    def _after_write(self, directory, readers):
+    def _local_owner_filenames(self):
+        topology = resolve_node_topology()
+        return [f"owner-{owner:05d}.bin" for owner in topology.local_ranks]
+
+    def _notify_write_start(self, directory):
+        if not isinstance(self._post_write_hook, StreamingPostWriteHook):
+            return
+        fn_args = compute_custom_function_config(self.args, self.args.custom_update_weight_post_write_path)
+        self._post_write_hook.on_write_start(fn_args, str(directory), self._local_owner_filenames())
+
+    def _notify_shard_sealed(self, directory, filename):
+        if not isinstance(self._post_write_hook, StreamingPostWriteHook):
+            return
+        fn_args = compute_custom_function_config(self.args, self.args.custom_update_weight_post_write_path)
+        self._post_write_hook.on_shard_sealed(fn_args, str(directory), filename)
+
+    def _notify_write_abort(self, directory):
+        if directory is None or not isinstance(self._post_write_hook, StreamingPostWriteHook):
+            return
+        try:
+            fn_args = compute_custom_function_config(self.args, self.args.custom_update_weight_post_write_path)
+            self._post_write_hook.on_write_abort(fn_args, str(directory))
+        except Exception:
+            logger.warning(
+                "[gpu delta] streaming post-write hook on_write_abort failed for %s", directory, exc_info=True
+            )
+
+    def _after_write(self, directory, readers, metric_prefix="post_write"):
         """Run the post-write hook on every rank once a publication is complete, before any reader."""
         if self._post_write_hook is None:
             return
         with _collective_phase("publication visibility"):
             fn_args = compute_custom_function_config(self.args, self.args.custom_update_weight_post_write_path)
-            self._post_write_hook(fn_args, str(directory), list(readers))
+            result = self._post_write_hook(fn_args, str(directory), list(readers))
+            if metric_prefix is not None and isinstance(result, dict) and not result.get("skipped"):
+                if "hook_wall_s" in result:
+                    self._post_write_metrics[f"perf/gpu_delta/{metric_prefix}_wall_s"] = float(result["hook_wall_s"])
+                if "pre_seal_pct" in result:
+                    self._post_write_metrics[f"perf/gpu_delta/{metric_prefix}_pre_seal_pct"] = float(
+                        result["pre_seal_pct"]
+                    )
 
     def _recovery_descriptor(self):
         # A repeated model/step can reuse compressed bytes, but fresh receivers
@@ -801,7 +844,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         if self._recovery_publication is None or self._recovery_publication["target_version"] != self._target_version:
             directory = self._stream_dir / f"recovery_v{self._target_version:06d}"
             descriptor = self._publish_recovery(directory, self._target_version)
-            self._after_write(directory, self.rollout_engines)
+            self._after_write(directory, self.rollout_engines, metric_prefix="recovery_post_write")
             self._recovery_publication = descriptor
         return self._recovery_publication
 
@@ -820,7 +863,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         descriptor = self._publish_recovery(directory, self._publication_version)
         _on_root(lambda: gpu_delta_publication.write_checkpoint_ready(directory, descriptor), broadcast_value=False)
         # No rollout engine reads it, so the hook gets no readers.
-        self._after_write(directory, ())
+        self._after_write(directory, (), metric_prefix=None)
 
     def _activate_subset(self, publication, engine_ids, weight_version, pause_mode=None):
         selected = set(engine_ids)
@@ -875,6 +918,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         def finish_owner():
             seal_started = time.monotonic()
             shard = self._writer.finish_shard(include_tensors=not self._catalog_cached)
+            self._notify_shard_sealed(self._version_dir, shard["files"][0]["name"])
             columns = shard["columns"]
             raw_bytes = columns["tensors.payload_nbytes"][self._owner_raw_mask]
             shard["producer_metrics"] = {
@@ -910,7 +954,11 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             }
             return shard
 
-        publication = self._seal_shards(self._version_dir, finish_owner, "payload sealing")
+        try:
+            publication = self._seal_shards(self._version_dir, finish_owner, "payload sealing")
+        except Exception:
+            self._notify_write_abort(self._version_dir)
+            raise
         self._after_write(self._version_dir, self.rollout_engines)
         return publication
 
@@ -1035,6 +1083,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         self.update_weight_metrics = {
             **publication["producer_summary_metrics"],
             **activation,
+            **self._post_write_metrics,
             **{f"perf/gpu_delta/payload_{key}": value for key, value in counts.items() if key != "wire_bytes"},
             "perf/update_weights_density": changed / max(total, 1),
             "perf/update_weights_wire_bytes": wire,

@@ -17,6 +17,7 @@ import safetensors.numpy
 import torch
 
 from miles_gpu_delta.trainer import protocol as gpu_delta
+from miles_gpu_delta.trainer.bulk_sync import StreamingPostWriteHook
 from miles_gpu_delta.utils import encoder as gpu_delta_encoder
 from miles_gpu_delta.utils import publication as gpu_delta_publication
 
@@ -1111,3 +1112,103 @@ def test_inexact_expert_scale_cannot_be_published():
     protocol._next_snapshot[name] = protocol._match_layout(name, torch.tensor([[1.5]]))
     with pytest.raises(ValueError, match="not exact positive finite UE8M0"):
         protocol._write_raw_tensors()
+
+
+def test_streaming_post_write_hook_lifecycle_recovery_and_abort(tmp_path, single_rank, monkeypatch):
+    protocol = _ready_protocol(tmp_path, monkeypatch)
+    events = []
+    fail_abort = False
+
+    class _RecordingStreamingHook(StreamingPostWriteHook):
+        def on_write_start(self, args, directory, owner_files):
+            events.append(("start", Path(directory).name, list(owner_files)))
+
+        def on_shard_sealed(self, args, directory, filename):
+            events.append(("seal", Path(directory).name, filename))
+
+        def on_write_abort(self, args, directory):
+            events.append(("abort", Path(directory).name))
+            if fail_abort:
+                raise RuntimeError("abort transport unreachable")
+
+        def __call__(self, args, directory, readers):
+            name = Path(directory).name
+            events.append(("after_write", name, len(readers)))
+            if not readers:
+                return {"mode": "multinode-stream", "skipped": True, "hook_wall_s": 0.0}
+            if name.startswith("recovery_"):
+                return {"mode": "multinode-warm", "hook_wall_s": 0.19}
+            return {"mode": "multinode-stream", "hook_wall_s": 0.42, "pre_seal_pct": 81.5}
+
+    protocol._post_write_hook = _RecordingStreamingHook()
+    monkeypatch.setattr(gpu_delta, "compute_custom_function_config", lambda args, path: args)
+
+    async def activate(clients, cohort, publication, weight_version=None, **options):
+        return _activation_result(cohort)
+
+    monkeypatch.setattr(gpu_delta.gpu_delta_session, "activate_publication", activate)
+
+    assert protocol.begin_sync(1, _buckets)
+    protocol.send_bucket([("w", torch.tensor([5, 6, 7, 8], dtype=torch.uint8))])
+    protocol.after_base_weights()
+    protocol.finalize(1)
+
+    assert events == [
+        ("start", "weight_v000001", ["owner-00000.bin"]),
+        ("seal", "weight_v000001", "owner-00000.bin"),
+        ("after_write", "weight_v000001", 2),
+    ]
+    assert protocol.update_weight_metrics["perf/gpu_delta/post_write_wall_s"] == pytest.approx(0.42)
+    assert protocol.update_weight_metrics["perf/gpu_delta/post_write_pre_seal_pct"] == pytest.approx(81.5)
+
+    # Recovery publications call __call__ only (warm fallback) and record recovery_post_write_wall_s
+    # without clobbering the ordinary update's post_write metrics.
+    events.clear()
+    protocol._cache_recovery_payload(protocol._snapshot, protocol._snapshot_step)
+    protocol._recovery_descriptor()
+    assert events == [("after_write", "recovery_v000001", 2)]
+    assert protocol._post_write_metrics["perf/gpu_delta/post_write_wall_s"] == pytest.approx(0.42)
+    assert protocol._post_write_metrics["perf/gpu_delta/post_write_pre_seal_pct"] == pytest.approx(81.5)
+    assert protocol._post_write_metrics["perf/gpu_delta/recovery_post_write_wall_s"] == pytest.approx(0.19)
+
+    # Checkpoint export passes empty readers and leaves update metrics untouched.
+    events.clear()
+    export_dir = tmp_path / "export_v1"
+    protocol.publish_committed_weights(export_dir)
+    assert events == [("after_write", "export_v1", 0)]
+    assert protocol._post_write_metrics["perf/gpu_delta/post_write_wall_s"] == pytest.approx(0.42)
+
+    # 1. Encoding failure in after_base_weights() triggers on_write_abort.
+    events.clear()
+    assert protocol.begin_sync(2, _buckets)
+    with pytest.raises(RuntimeError, match="Exporter omitted original owner tensors"):
+        protocol.after_base_weights()
+    assert events == [
+        ("start", "weight_v000002", ["owner-00000.bin"]),
+        ("abort", "weight_v000002"),
+    ]
+
+    # 2. Sealing failure in _publish() triggers on_write_abort.
+    protocol._uncommitted = False
+    events.clear()
+    assert protocol.begin_sync(3, _buckets)
+    protocol.send_bucket([("w", torch.tensor([9, 10, 11, 12], dtype=torch.uint8))])
+    protocol.after_base_weights()
+    monkeypatch.setattr(protocol._writer, "finish_shard", Mock(side_effect=OSError("disk full")))
+    with pytest.raises(RuntimeError, match="payload sealing failed.*disk full"):
+        protocol._publish()
+    assert events == [
+        ("start", "weight_v000003", ["owner-00000.bin"]),
+        ("abort", "weight_v000003"),
+    ]
+
+    # 3. Setup failure in begin_sync() triggers on_write_abort, and an abort error never masks setup error.
+    protocol._uncommitted = False
+    events.clear()
+    fail_abort = True
+    monkeypatch.setattr(
+        gpu_delta.gpu_delta_publication, "PublicationWriter", Mock(side_effect=OSError("mkdir failed"))
+    )
+    with pytest.raises(RuntimeError, match="publication setup failed.*mkdir failed"):
+        protocol.begin_sync(4, _buckets)
+    assert events == [("abort", "weight_v000004")]
