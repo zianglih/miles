@@ -332,6 +332,93 @@ class TestRouterProbe:
         assert router_probes[0].json_payload["sampling_params"]["max_new_tokens"] == 1
 
 
+class TestProtocolEvalSnapshotPinner:
+    @pytest.mark.parametrize("retryable,expected_attempts", [(False, 1), (True, 2)])
+    async def test_custom_protocol_pinner_replaces_disk_reload_and_honors_retryable(
+        self, router_ready, retryable, expected_attempts
+    ):
+        from miles.backends.training_utils.weight_update.protocol import EvalSnapshotPinner, WeightTransferProtocol
+        from miles.utils.args.custom_function import CustomFunctionConfig
+        from miles.utils.function_registry import function_registry
+
+        pin_calls: list[tuple[int, str, str, float]] = []
+
+        class _Pinner(EvalSnapshotPinner):
+            async def pin(self, clients, checkpoint_dir, weight_version, timeout):
+                pin_calls.append((len(clients), checkpoint_dir, weight_version, timeout))
+                raise TimeoutError("lost reply")
+
+        _Pinner.retryable = retryable
+
+        class _Protocol(WeightTransferProtocol):
+            @classmethod
+            def create_eval_snapshot_pinner(cls, args):
+                return _Pinner()
+
+            def connect(self, *args, **kwargs):
+                raise NotImplementedError
+
+            def send_bucket(self, bucket):
+                raise NotImplementedError
+
+        plugin_path = "test_plugins.EvalPinnerProtocol"
+        log: list = []
+        fleet = make_fleet(
+            make_args(
+                update_weight_transfer_mode="custom",
+                custom_weight_transfer_protocol_path=CustomFunctionConfig(path=plugin_path),
+            ),
+            [FakeEngine(log)],
+        )
+
+        with function_registry.temporary(plugin_path, _Protocol):
+            pin = await fleet.pin("/snap/step_5", "5")
+
+        assert pin == EvalFleetPin(skip_reason="pin_violation")
+        assert len(pin_calls) == expected_attempts
+        assert pin_calls[0] == (1, "/snap/step_5", "5", eval_fleet_mod.EVAL_WEIGHT_LOAD_TIMEOUT_SECS)
+        assert log == []
+
+    async def test_custom_protocol_pinner_verifies_serving_version_after_pin(self, router_ready):
+        from miles.backends.training_utils.weight_update.protocol import EvalSnapshotPinner, WeightTransferProtocol
+        from miles.utils.args.custom_function import CustomFunctionConfig
+        from miles.utils.function_registry import function_registry
+
+        class _Pinner(EvalSnapshotPinner):
+            retryable = False
+
+            async def pin(self, clients, checkpoint_dir, weight_version, timeout):
+                for client in clients:
+                    client.weight_version = weight_version
+
+        class _Protocol(WeightTransferProtocol):
+            @classmethod
+            def create_eval_snapshot_pinner(cls, args):
+                return _Pinner()
+
+            def connect(self, *args, **kwargs):
+                raise NotImplementedError
+
+            def send_bucket(self, bucket):
+                raise NotImplementedError
+
+        plugin_path = "test_plugins.EvalPinnerSuccessProtocol"
+        log: list = []
+        fleet = make_fleet(
+            make_args(
+                update_weight_transfer_mode="custom",
+                custom_weight_transfer_protocol_path=CustomFunctionConfig(path=plugin_path),
+            ),
+            [FakeEngine(log), FakeEngine(log)],
+        )
+
+        with function_registry.temporary(plugin_path, _Protocol):
+            pin = await fleet.pin("/snap/step_8", "8")
+
+        assert pin == EvalFleetPin(skip_reason=None)
+        assert log == [("get_weight_version", (), {}), ("get_weight_version", (), {})]
+
+
 class FakeInferenceController:
     def __init__(self, pins: list[EvalFleetPin], *, info: EvalFleetInfo | None = _FLEET_INFO):
         self.calls: list[dict] = []

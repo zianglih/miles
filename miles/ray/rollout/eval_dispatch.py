@@ -5,6 +5,8 @@ import shutil
 import time
 from collections import deque
 
+from miles.backends.training_utils.weight_update.protocol import protocol_uses_eval_snapshots
+
 logger = logging.getLogger(__name__)
 
 
@@ -69,7 +71,10 @@ class EvalDispatcher:
         if self.args.offload_train:
             await self.actor_model.onload()
         try:
-            await self.actor_model.export_hf(rollout_id, hf_dir)
+            if protocol_uses_eval_snapshots(self.args):
+                await self.actor_model.export_eval_snapshot(rollout_id, hf_dir)
+            else:
+                await self.actor_model.export_hf(rollout_id, hf_dir)
         finally:
             if self.args.offload_train:
                 await self.actor_model.offload()

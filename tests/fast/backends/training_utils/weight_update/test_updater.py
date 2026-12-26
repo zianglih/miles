@@ -1,4 +1,5 @@
 from argparse import Namespace
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -141,3 +142,61 @@ class TestGatherLoraChecksums:
     def test_other_ranks_get_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Only rank 0 passes the manifest to the engines."""
         assert self._gather(monkeypatch, rank=1, manifests=[{"lora": {}}, {"lora": {"x": "h"}}]) is None
+
+
+class TestExportEvalSnapshot:
+    def _make_updater(self, protocol: Any) -> updater_module.WeightUpdater:
+        updater = object.__new__(updater_module.WeightUpdater)
+        updater.protocol = protocol
+        updater.parallel_state = SimpleNamespace(tag="ps")
+        updater._hf_weight_iterator = SimpleNamespace(placement="placement")
+        updater._iter_base_buckets = lambda *, materialize: iter(())
+        return updater
+
+    def test_standalone_export_creates_directory_and_stamps_complete_marker(self, tmp_path) -> None:
+        calls = []
+
+        class _Protocol:
+            def export_eval_snapshot(
+                self, path, weight_version, iter_buckets, *, parallel_state, placement, in_hf_export=False
+            ):
+                calls.append((path, weight_version, parallel_state, placement, in_hf_export))
+                (tmp_path / "step_3" / "payload.json").write_text("ok")
+
+        target = tmp_path / "step_3"
+        updater = self._make_updater(_Protocol())
+        updater.export_eval_snapshot(str(target), 7)
+
+        assert calls == [(str(target), 7, updater.parallel_state, "placement", False)]
+        assert (target / "payload.json").read_text() == "ok"
+        assert (target / ".complete").is_file()
+
+    def test_failed_standalone_export_cleans_up_directory(self, tmp_path) -> None:
+        class _FailingProtocol:
+            def export_eval_snapshot(self, path, *_args, **_kwargs):
+                (tmp_path / "step_4" / "partial").write_text("bad")
+                raise RuntimeError("snapshot write failed")
+
+        target = tmp_path / "step_4"
+        with pytest.raises(RuntimeError, match="snapshot write failed"):
+            self._make_updater(_FailingProtocol()).export_eval_snapshot(str(target), 9)
+
+        assert not target.exists()
+
+    def test_in_hf_export_preserves_existing_hf_directory(self, tmp_path) -> None:
+        target = tmp_path / "hf_save"
+        target.mkdir()
+        (target / "model.safetensors").write_bytes(b"weights")
+        (target / ".complete").touch()
+        seen = []
+
+        class _Protocol:
+            def export_eval_snapshot(self, path, weight_version, iter_buckets, *, in_hf_export=False, **_kwargs):
+                seen.append((path, weight_version, in_hf_export))
+                (target / "companion").write_text("ready")
+
+        self._make_updater(_Protocol()).export_eval_snapshot(str(target), 11, in_hf_export=True)
+
+        assert seen == [(str(target), 11, True)]
+        assert (target / "model.safetensors").read_bytes() == b"weights"
+        assert (target / "companion").read_text() == "ready"
